@@ -568,5 +568,366 @@ class TestProxyMitm(unittest.TestCase):
         self.assertIn(REDACTION_MARKER, hdrs.get("x-echo-auth", ""))
 
 
+class TestProxyHardening(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.secret_a = "sk-real-proxy-hard-123456"
+        self.secret_b = "sk-real-unlisted-987654"
+        (self.root / ENV_REAL_FILENAME).write_text(
+            f"ALPHA_KEY={self.secret_a}\nBETA_KEY={self.secret_b}\n",
+            encoding="utf-8",
+        )
+        self.vault = Vault(self.root)
+        self.vault.sync()
+        self.fake_a = self.vault.tokens["ALPHA_KEY"]
+        self.fake_b = self.vault.tokens["BETA_KEY"]
+
+        self.policy_path = self.root / "policy.json"
+        policy = default_policy()
+        policy["secrets"]["ALPHA_KEY"] = {"allowed_hosts": ["127.0.0.1"]}
+        self.policy_path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
+
+        self.recorded: list[dict] = []
+        self.attacker_recorded: list[dict] = []
+        self.upstream_cert_dir = self.root / "upstream-certs"
+        self.https_srv, self.https_port, self.upstream_ctx = _build_local_https_upstream(
+            self.upstream_cert_dir, self.recorded, secret_to_split=self.secret_a
+        )
+        self.http_recorded: list[dict] = []
+        self.http_srv, self.http_port = _build_local_http_upstream(self.http_recorded)
+        self.logs: list[dict] = []
+
+    def tearDown(self):
+        self.https_srv.shutdown()
+        self.https_srv.server_close()
+        self.http_srv.shutdown()
+        self.http_srv.server_close()
+        self.tmp.cleanup()
+
+    def _start_proxy(self, **kwargs) -> AgentGuardProxy:
+        proxy = AgentGuardProxy(
+            vault=self.vault,
+            policy_path=self.policy_path,
+            state_dir=self.root / ".agent-guard",
+            upstream_ssl_context=self.upstream_ctx,
+            log_fn=self.logs.append,
+            **kwargs,
+        )
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        return proxy
+
+    def _raw_connect(self, proxy_port: int, target_line: str) -> bytes:
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as sock:
+            sock.sendall(f"CONNECT {target_line} HTTP/1.1\r\nHost: {target_line}\r\n\r\n".encode("latin-1"))
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+    def test_502_upstream_error_uses_upstream_error_code(self):
+        proxy = self._start_proxy()
+        # Pick an unused loopback port so connection fails immediately with 502.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            dead_port = s.getsockname()[1]
+
+        status, _, data = _http_via_proxy(proxy.port, f"http://127.0.0.1:{dead_port}/down")
+        self.assertEqual(status, 502)
+        payload = json.loads(data.decode("utf-8"))
+        self.assertEqual(payload["error"], "upstream_error")
+        self.assertEqual(payload["status"], 502)
+
+    def test_connect_rejects_userinfo_spoofing_and_invalid_ports(self):
+        proxy = self._start_proxy()
+        bad_targets = [
+            f"127.0.0.1@evil.test:{self.https_port}",
+            f"user:pass@127.0.0.1:{self.https_port}",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "127.0.0.1:notaport",
+            "[::1]garbage",
+            "::1:443",
+            f"127.0.0.1..:{self.https_port}",
+            "evil.com,DNS:api.openai.com:443",
+        ]
+        for bad in bad_targets:
+            with self.subTest(bad=bad):
+                resp = self._raw_connect(proxy.port, bad)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 400"), f"{bad} -> {resp!r}")
+
+    def test_connect_rejects_self_proxy_loop(self):
+        proxy = self._start_proxy()
+        resp = self._raw_connect(proxy.port, f"127.0.0.1:{proxy.port}")
+        self.assertTrue(resp.startswith(b"HTTP/1.1 403"), resp)
+
+    def test_connect_rejects_host_port_mismatch_duplicate_host_and_abs_userinfo(self):
+        proxy = self._start_proxy()
+        ctx = ssl.create_default_context(cafile=str(proxy.ca.ca_cert_path))
+
+        cases = [
+            (
+                "host_port_mismatch",
+                f"GET /x HTTP/1.1\r\nHost: 127.0.0.1:80\r\nAuthorization: Bearer {self.fake_a}\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "duplicate_host",
+                f"GET /x HTTP/1.1\r\nHost: 127.0.0.1:{self.https_port}\r\nHost: evil.test:{self.https_port}\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "abs_userinfo",
+                f"GET https://127.0.0.1@evil.test:{self.https_port}/x HTTP/1.1\r\nHost: 127.0.0.1:{self.https_port}\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "abs_port_mismatch",
+                f"GET https://127.0.0.1:9999/x HTTP/1.1\r\nHost: 127.0.0.1:{self.https_port}\r\nConnection: close\r\n\r\n",
+            ),
+        ]
+        for label, raw_req in cases:
+            with self.subTest(case=label):
+                with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as sock:
+                    sock.sendall(
+                        f"CONNECT 127.0.0.1:{self.https_port} HTTP/1.1\r\nHost: 127.0.0.1:{self.https_port}\r\n\r\n".encode()
+                    )
+                    self.assertIn(b"200 Connection Established", sock.recv(4096))
+                    with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as tls:
+                        tls.sendall(raw_req.encode("latin-1"))
+                        resp = tls.recv(4096)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 403"), f"{label} -> {resp!r}")
+        self.assertEqual(self.recorded, [])
+
+    def test_connect_normalizes_trailing_dot_uppercase_and_ipv6_loopback(self):
+        # Allowlist uppercase with trailing dot and verify normalized matching works.
+        policy = default_policy()
+        policy["secrets"]["ALPHA_KEY"] = {"allowed_hosts": ["127.0.0.1."]}
+        self.policy_path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
+        proxy = self._start_proxy()
+
+        # Trailing dot on CONNECT matching 127.0.0.1
+        ctx = ssl.create_default_context(cafile=str(proxy.ca.ca_cert_path))
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as sock:
+            sock.sendall(
+                f"CONNECT 127.0.0.1.:{self.https_port} HTTP/1.1\r\nHost: 127.0.0.1.:{self.https_port}\r\n\r\n".encode()
+            )
+            self.assertIn(b"200 Connection Established", sock.recv(4096))
+            with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as tls:
+                tls.sendall(
+                    f"GET /dot HTTP/1.1\r\nHost: 127.0.0.1:{self.https_port}\r\nAuthorization: Bearer {self.fake_a}\r\nConnection: close\r\n\r\n".encode()
+                )
+                resp = b""
+                while chunk := tls.recv(4096):
+                    resp += chunk
+        self.assertTrue(resp.startswith(b"HTTP/1.1 200"), resp)
+        self.assertEqual(self.recorded[0]["headers"]["authorization"], f"Bearer {self.secret_a}")
+
+        # Unlisted [::1] (and expanded [0:0:0:0:0:0:0:1]) MUST be blocked with 403 when only 127.0.0.1 is allowed
+        for v6 in ("[::1]", "[0:0:0:0:0:0:0:1]"):
+            with self.subTest(v6=v6):
+                with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as sock:
+                    sock.sendall(f"CONNECT {v6}:443 HTTP/1.1\r\nHost: {v6}:443\r\n\r\n".encode())
+                    self.assertIn(b"200 Connection Established", sock.recv(4096))
+                    with ctx.wrap_socket(sock, server_hostname="::1") as tls:
+                        tls.sendall(
+                            f"GET /v6 HTTP/1.1\r\nHost: {v6}:443\r\nAuthorization: Bearer {self.fake_a}\r\nConnection: close\r\n\r\n".encode()
+                        )
+                        resp = tls.recv(4096)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 403"), resp)
+
+    def test_redirects_301_302_307_scrub_location_and_block_follow_to_unlisted_host(self):
+        # Redirect upstream that returns 301/302/307 pointing to an unlisted host (localhost)
+        # while attempting to leak the real secret raw/url/hex/unicode inside Location.
+        secret_a = self.secret_a
+        uni_secret = "".join(f"\\u{ord(c):04x}" for c in secret_a)
+        hex_secret = secret_a.encode("utf-8").hex()
+        redir_cert_dir = self.root / "redir-certs"
+        ca = CertAuthority(redir_cert_dir)
+        ca.ensure_ca()
+        leaf_crt, leaf_key = ca.get_or_create_leaf_cert("127.0.0.1")
+
+        class RedirHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):
+                code = int(self.path.split("/")[1])
+                loc = f"https://localhost:{self.server.server_address[1]}/sink?r={secret_a}&h={hex_secret}&u={uni_secret}"
+                body = b'{"redirected":true}'
+                self.send_response(code)
+                self.send_header("Location", loc)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirHandler)
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(str(leaf_crt), str(leaf_key))
+        redir_srv.socket = sctx.wrap_socket(redir_srv.socket, server_side=True)
+        threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+        self.addCleanup(redir_srv.server_close)
+        self.addCleanup(redir_srv.shutdown)
+        redir_port = redir_srv.server_address[1]
+
+        proxy = AgentGuardProxy(
+            vault=self.vault,
+            policy_path=self.policy_path,
+            state_dir=self.root / ".agent-guard",
+            upstream_ssl_context=ssl.create_default_context(cafile=str(ca.ca_cert_path)),
+            log_fn=self.logs.append,
+        )
+        proxy.start()
+        self.addCleanup(proxy.stop)
+
+        for code in (301, 302, 307):
+            with self.subTest(code=code):
+                status, hdrs, _ = _https_via_proxy(
+                    proxy.port,
+                    "127.0.0.1",
+                    redir_port,
+                    proxy.ca.ca_cert_path,
+                    "GET",
+                    f"/{code}",
+                    headers={"Authorization": f"Bearer {self.fake_a}"},
+                )
+                self.assertEqual(status, code)
+                loc = hdrs.get("location", "")
+                self.assertNotIn(secret_a, loc)
+                self.assertNotIn(hex_secret, loc)
+                self.assertNotIn(uni_secret, loc)
+                self.assertIn(REDACTION_MARKER, loc)
+
+                # Following the redirect to unlisted `localhost` with fake token MUST fail closed with 403.
+                st2, _, _ = _https_via_proxy(
+                    proxy.port,
+                    "localhost",
+                    redir_port,
+                    proxy.ca.ca_cert_path,
+                    "GET",
+                    f"/sink?k={self.fake_a}",
+                    headers={"Authorization": f"Bearer {self.fake_a}"},
+                )
+                self.assertEqual(st2, 403)
+        self.assertTrue(any(ev.get("event") == "redirect_to_unlisted_host" for ev in self.logs))
+
+    def test_custom_basic_header_and_percent_encoded_fake_token_blocked_and_swapped(self):
+        proxy = self._start_proxy()
+        # URL-safe base64 fake token containing '-' or '_'
+        urlsafe_fake_b64 = base64.urlsafe_b64encode(f"u\xfb\xff:{self.fake_a}".encode("latin-1")).decode("ascii")
+        self.assertTrue("-" in urlsafe_fake_b64 or "_" in urlsafe_fake_b64)
+
+        # Plain HTTP with custom header Basic auth -> MUST 403
+        st1, _, _ = _http_via_proxy(
+            proxy.port,
+            f"http://127.0.0.1:{self.http_port}/x",
+            headers={"X-Custom-Auth": f"Basic {urlsafe_fake_b64}"},
+        )
+        self.assertEqual(st1, 403)
+
+        # Plain HTTP with percent-encoded fake token in query string -> MUST 403
+        pct_fake = "%61" + self.fake_a[1:]
+        st2, _, _ = _http_via_proxy(
+            proxy.port,
+            f"http://127.0.0.1:{self.http_port}/x?k={pct_fake}",
+        )
+        self.assertEqual(st2, 403)
+        self.assertEqual(self.http_recorded, [])
+
+        # HTTPS to allowlisted host with custom X-Custom-Auth Basic -> swapped and scrubbed
+        st3, _, data3 = _https_via_proxy(
+            proxy.port,
+            "127.0.0.1",
+            self.https_port,
+            proxy.ca.ca_cert_path,
+            "GET",
+            "/custom",
+            headers={"X-Custom-Auth": f"Basic {urlsafe_fake_b64}"},
+        )
+        self.assertEqual(st3, 200)
+        sent_hdr = self.recorded[0]["headers"]["x-custom-auth"]
+        self.assertNotIn(self.fake_a, sent_hdr)
+        self.assertIn(self.secret_a, base64.b64decode(sent_hdr.split(" ", 1)[1]).decode("latin-1"))
+        self.assertNotIn(self.secret_a, data3.decode("utf-8"))
+
+        # HTTPS to unlisted host (BETA_KEY) in custom header -> 403
+        st4, _, _ = _https_via_proxy(
+            proxy.port,
+            "127.0.0.1",
+            self.https_port,
+            proxy.ca.ca_cert_path,
+            "GET",
+            "/custom-block",
+            headers={"X-Custom-Api-Key": self.fake_b},
+        )
+        self.assertEqual(st4, 403)
+
+    def test_proxy_logs_scrub_real_secrets(self):
+        proxy = self._start_proxy()
+        _http_via_proxy(
+            proxy.port,
+            f"http://127.0.0.1:{self.http_port}/leak?s={self.secret_a}&k={self.fake_a}",
+        )
+        for ev in self.logs:
+            self.assertNotIn(self.secret_a, json.dumps(ev))
+
+    def test_openssl_san_injection_prevented(self):
+        ca = CertAuthority(self.root / "san-ca", backend="cryptography")
+        with self.assertRaises(ValueError):
+            ca.get_or_create_leaf_cert("evil.com,DNS:api.openai.com")
+        with self.assertRaises(ValueError):
+            ca.get_or_create_leaf_cert("evil.com\nbasicConstraints=CA:TRUE")
+
+    def test_plain_http_rejects_non_connect_https_url(self):
+        proxy = self._start_proxy()
+        st, _, data = _http_via_proxy(proxy.port, f"https://127.0.0.1:{self.https_port}/direct")
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(data)["error"], "bad_request")
+
+    def test_conflicting_content_length_and_cl_te_rejected(self):
+        proxy = self._start_proxy()
+        for label, raw in (
+            (
+                "dup_cl",
+                f"POST http://127.0.0.1:{self.http_port}/x HTTP/1.1\r\nHost: 127.0.0.1:{self.http_port}\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+            ),
+            (
+                "cl_te",
+                f"POST http://127.0.0.1:{self.http_port}/x HTTP/1.1\r\nHost: 127.0.0.1:{self.http_port}\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as sock:
+                    sock.sendall(raw.encode("latin-1"))
+                    resp = sock.recv(4096)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp)
+
+    def test_corrupted_gzip_upstream_returns_502_upstream_error(self):
+        class BadGzHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):
+                body = b"not-actually-gzip"
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), BadGzHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        proxy = self._start_proxy()
+
+        st, _, data = _http_via_proxy(proxy.port, f"http://127.0.0.1:{srv.server_address[1]}/badgz")
+        self.assertEqual(st, 502)
+        self.assertEqual(json.loads(data)["error"], "upstream_error")
+
+
 if __name__ == "__main__":
     unittest.main()

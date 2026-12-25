@@ -1,0 +1,4 @@
+.env.real
+.agent-guard/
+__pycache__/
+founder/

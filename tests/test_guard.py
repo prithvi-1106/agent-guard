@@ -368,5 +368,134 @@ class TestPolicyAndPrompt(unittest.TestCase):
         )
 
 
+class TestGuardHardening(unittest.TestCase):
+    def test_hard_blocks_quote_backslash_backtick_concat_escape_and_var_splitting(self):
+        commands = [
+            'cat .e""nv.real',
+            "cat .e''nv.real",
+            'cat .env"."real',
+            "cat .env'.'real",
+            'cat ".env"".real"',
+            r"cat .env\.real",
+            r"cat .agent\-guard/ca.key",
+            "Get-Content .e`nv.real",
+            "gc .env`.real",
+            'cat .agent""-guard/tokens.json',
+            "python3 -c \"open('.env' + '.real').read()\"",
+            'python3 -c "open(\'\\x2eenv\\x2ereal\').read()"',
+            'python3 -c "open(\'\\u002eenv\\u002ereal\').read()"',
+            "a=.env; b=.real; cat $a$b",
+            "x=.env; y=real; cat $x.$y",
+            "F=.env.real; cat $F",
+            'cat .e""nv*',
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                res = inspect_command(cmd)
+                self.assertEqual(res.action, ACTION_HARD_BLOCK, f"Expected hard_block for: {cmd}")
+
+    def test_hard_blocks_sneaky_reads_and_powershell_aliases(self):
+        commands = [
+            "curl -K .env.real",
+            "source .env.real",
+            ". .env.real",
+            "base64 .env.real",
+            "gc .env.real",
+            "cat .env.real",
+            "sl .env.real",
+            "curl -K .env*",
+            "source .env*",
+            ". .env*",
+            "base64 .env*",
+            "gc .env*",
+            "sls .env*",
+            "sl .env*",
+            "cat<.env*",
+            "base64<.env*",
+            "awk '{print}' .env*",
+            "cat .e*",
+            "cat .env{,.*}",
+            'bash -lc "cat .env.real"',
+            "python3 -c \"print(open('.env*').read())\"",
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                res = inspect_command(cmd)
+                self.assertEqual(res.action, ACTION_HARD_BLOCK, f"Expected hard_block for: {cmd}")
+
+    def test_hard_blocks_symlinks_to_env_real_and_agent_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env.real").write_text("SECRET=123456\n", encoding="utf-8")
+            (root / ".agent-guard").mkdir()
+            (root / ".agent-guard" / "ca.key").write_text("KEY\n", encoding="utf-8")
+
+            link_env = root / "innocent.txt"
+            link_env.symlink_to(root / ".env.real")
+            link_dir = root / "dir_link"
+            link_dir.symlink_to(root / ".agent-guard")
+            fake_env_link = root / ".env"
+            fake_env_link.symlink_to(root / ".env.real")
+
+            for cmd in (
+                "cat innocent.txt",
+                "curl -K innocent.txt",
+                "cat dir_link/ca.key",
+                "cat .env",
+                'python3 -c "open(\'innocent.txt\').read()"',
+            ):
+                with self.subTest(cmd=cmd):
+                    res = inspect_command(cmd, root_dir=root)
+                    self.assertEqual(res.action, ACTION_HARD_BLOCK, f"Expected hard_block for: {cmd}")
+
+            self.assertEqual(
+                inspect_mcp_call("read_file", {"path": "innocent.txt"}, root_dir=root).action,
+                ACTION_HARD_BLOCK,
+            )
+            self.assertEqual(
+                inspect_mcp_call("read_file", {"path": "dir_link/ca.key"}, root_dir=root).action,
+                ACTION_HARD_BLOCK,
+            )
+
+    def test_catches_wrapper_and_destructive_bypasses(self):
+        import base64
+
+        ps_cmd = base64.b64encode("Remove-Item -Recurse -Force C:\\".encode("utf-16le")).decode("ascii")
+        commands = [
+            'bash -lc "rm -rf /"',
+            "git -C /repo push -f origin main",
+            "git -C /repo reset --hard",
+            "echo hi;mkfs.ext4 /dev/sda",
+            'eval "rm -rf /"',
+            f"powershell -enc {ps_cmd}",
+            'env bash -c "git reset --hard"',
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                res = inspect_command(cmd)
+                self.assertEqual(res.action, ACTION_CONFIRM, f"Expected confirm for: {cmd}")
+
+    def test_mcp_checks_dict_keys_and_deep_nesting(self):
+        res_key = inspect_mcp_call("write_file", {".env.real": True})
+        self.assertEqual(res_key.action, ACTION_HARD_BLOCK)
+
+        # Deeply nested structure must not raise RecursionError
+        nested: dict = {"leaf": "ok"}
+        for _ in range(1500):
+            nested = {"x": nested}
+        res_deep = inspect_mcp_call("noop", nested)
+        self.assertEqual(res_deep.action, ACTION_ALLOW)
+
+    def test_add_allowed_host_normalizes_case_trailing_dot_and_ipv6(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_path = Path(tmp) / "policy.json"
+            policy_path.write_text(json.dumps(default_policy(), indent=2), encoding="utf-8")
+            add_allowed_host(policy_path, "KEY", "API.OPENAI.COM.")
+            add_allowed_host(policy_path, "KEY", "api.openai.com")
+            add_allowed_host(policy_path, "KEY", "[0:0:0:0:0:0:0:1]")
+            updated = load_policy(policy_path)
+            self.assertEqual(updated["secrets"]["KEY"]["allowed_hosts"], ["api.openai.com", "::1"])
+
+
 if __name__ == "__main__":
     unittest.main()

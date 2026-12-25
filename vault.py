@@ -34,7 +34,19 @@ _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BASIC_AUTH_BYTES_RE = re.compile(rb"(?i)(basic\s+)([A-Za-z0-9+/=_-]{4,})")
 _BASIC_AUTH_STR_RE = re.compile(r"(?i)(basic\s+)([A-Za-z0-9+/=_-]{4,})")
 _TRAILING_BASIC_BYTES_RE = re.compile(rb"(?i)basic\s+[A-Za-z0-9+/=_-]*$")
-_MAX_BASIC_HOLD_BYTES = 1024
+_MAX_BASIC_HOLD_BYTES = 8192
+_MAX_ESCAPED_HOLD_CAP = 8192
+_SIMPLE_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+_HEX_DIGIT_SET = frozenset("0123456789abcdefABCDEF")
 
 
 def _strip_matching_quotes(value: str) -> str:
@@ -144,14 +156,76 @@ def ensure_gitignore(root_dir: Path | str) -> bool:
     return True
 
 
+def decode_basic_token(token: bytes) -> bytes | None:
+    """Strictly decode standard or URL-safe Base64 (padded or unpadded)."""
+    if not token:
+        return None
+    stripped = token.rstrip(b"=")
+    if not stripped or len(stripped) % 4 == 1:
+        return None
+    padded = stripped + (b"=" * (-len(stripped) % 4))
+    # Reject mixed standard+urlsafe alphabets, and normalize urlsafe to standard
+    # so validate=True catches invalid characters instead of silently dropping '-' and '_'.
+    has_std = b"+" in padded or b"/" in padded
+    has_url = b"-" in padded or b"_" in padded
+    if has_std and has_url:
+        return None
+    normalized = padded.replace(b"-", b"+").replace(b"_", b"/") if has_url else padded
+    try:
+        return base64.b64decode(normalized, validate=True)
+    except Exception:
+        return None
+
+
 def _decode_basic_candidate(token: bytes) -> bytes | None:
-    padded = token + (b"=" * (-len(token) % 4))
-    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
-        try:
-            return decoder(padded)
-        except Exception:
-            continue
-    return None
+    return decode_basic_token(token)
+
+
+def unescape_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Decode JSON/JS/hex escape sequences while tracking original (start, end) spans."""
+    chars: list[str] = []
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in _SIMPLE_ESCAPES:
+                chars.append(_SIMPLE_ESCAPES[nxt])
+                spans.append((i, i + 2))
+                i += 2
+                continue
+            if nxt == "u" and i + 6 <= n:
+                hx = text[i + 2 : i + 6]
+                if all(c in _HEX_DIGIT_SET for c in hx):
+                    code = int(hx, 16)
+                    # Combine UTF-16 surrogate pairs when present.
+                    if 0xD800 <= code <= 0xDBFF and i + 12 <= n and text[i + 6 : i + 8] == "\\u":
+                        hx2 = text[i + 8 : i + 12]
+                        if all(c in _HEX_DIGIT_SET for c in hx2):
+                            low = int(hx2, 16)
+                            if 0xDC00 <= low <= 0xDFFF:
+                                full = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                                chars.append(chr(full))
+                                spans.append((i, i + 12))
+                                i += 12
+                                continue
+                    chars.append(chr(code))
+                    spans.append((i, i + 6))
+                    i += 6
+                    continue
+            if nxt == "x" and i + 4 <= n:
+                hx = text[i + 2 : i + 4]
+                if all(c in _HEX_DIGIT_SET for c in hx):
+                    chars.append(chr(int(hx, 16)))
+                    spans.append((i, i + 4))
+                    i += 4
+                    continue
+        chars.append(ch)
+        spans.append((i, i + 1))
+        i += 1
+    return "".join(chars), spans
 
 
 def _build_variants(secret: str) -> set[str]:
@@ -160,6 +234,13 @@ def _build_variants(secret: str) -> set[str]:
     json_escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
     if json_escaped != secret:
         variants.add(json_escaped)
+    json_ascii = json.dumps(secret, ensure_ascii=True)[1:-1]
+    if json_ascii != secret:
+        variants.add(json_ascii)
+    if "/" in json_escaped:
+        variants.add(json_escaped.replace("/", r"\/"))
+    if "/" in json_ascii:
+        variants.add(json_ascii.replace("/", r"\/"))
 
     variants.add(urllib.parse.quote(secret, safe=""))
     variants.add(urllib.parse.quote_plus(secret))
@@ -173,8 +254,43 @@ def _build_variants(secret: str) -> set[str]:
     return {v for v in variants if v}
 
 
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _marker_spans_str(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    start = 0
+    mlen = len(REDACTION_MARKER)
+    while True:
+        idx = text.find(REDACTION_MARKER, start)
+        if idx == -1:
+            break
+        spans.append((idx, idx + mlen))
+        start = idx + mlen
+    return spans
+
+
+def _overlaps_any(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:
+    for r_start, r_end in ranges:
+        if start < r_end and end > r_start:
+            return True
+    return False
+
+
 class SecretScrubber:
-    """Scrubs real secrets across raw, JSON-escaped, URL, Base64, and Basic-auth forms."""
+    """Scrubs real secrets across raw, JSON-escaped, unicode/hex-escaped, URL, Base64, hex, and Basic-auth forms."""
 
     def __init__(
         self,
@@ -193,23 +309,71 @@ class SecretScrubber:
         self._extra_values: tuple[str, ...] = tuple(
             dict.fromkeys(v for v in extra_values if v and len(v) >= min_secret_len)
         )
+        self.max_secret_len: int = max((len(b) for b in self._raw_secret_bytes), default=0)
 
         str_patterns: set[str] = set()
-        for secret in self._raw_secrets:
+        hex_patterns: set[str] = set()
+        for secret, raw_b in zip(self._raw_secrets, self._raw_secret_bytes):
             str_patterns.update(_build_variants(secret))
+            hex_patterns.add(raw_b.hex())
         for extra in self._extra_values:
             str_patterns.add(extra)
 
         ordered_str = sorted(str_patterns, key=len, reverse=True)
         ordered_bytes = sorted({p.encode("utf-8") for p in str_patterns}, key=len, reverse=True)
+        ordered_hex_str = sorted(hex_patterns, key=len, reverse=True)
+        ordered_hex_bytes = [h.encode("ascii") for h in ordered_hex_str]
 
-        self._str_regex: re.Pattern[str] | None = (
-            re.compile("|".join(re.escape(p) for p in ordered_str)) if ordered_str else None
+        self._marker_in_secrets: bool = any(s in REDACTION_MARKER for s in self._raw_secrets) or any(
+            e in REDACTION_MARKER for e in self._extra_values
         )
+
+        str_parts: list[str] = []
+        bytes_parts: list[bytes] = []
+        if self._marker_in_secrets:
+            str_parts.append(re.escape(REDACTION_MARKER))
+            bytes_parts.append(re.escape(REDACTION_MARKER_BYTES))
+        str_parts.extend(f"(?i:{re.escape(h)})" for h in ordered_hex_str)
+        str_parts.extend(re.escape(p) for p in ordered_str)
+        bytes_parts.extend(rb"(?i:" + re.escape(h) + rb")" for h in ordered_hex_bytes)
+        bytes_parts.extend(re.escape(p) for p in ordered_bytes)
+
+        self._str_regex: re.Pattern[str] | None = re.compile("|".join(str_parts)) if (ordered_str or ordered_hex_str) else None
         self._bytes_regex: re.Pattern[bytes] | None = (
-            re.compile(b"|".join(re.escape(p) for p in ordered_bytes)) if ordered_bytes else None
+            re.compile(b"|".join(bytes_parts)) if (ordered_bytes or ordered_hex_bytes) else None
         )
-        self.max_pattern_len: int = len(ordered_bytes[0]) if ordered_bytes else 0
+        max_plain = len(ordered_bytes[0]) if ordered_bytes else 0
+        max_hex = len(ordered_hex_bytes[0]) if ordered_hex_bytes else 0
+        self.max_pattern_len: int = max(max_plain, max_hex)
+        self._raw_str_regex: re.Pattern[str] | None = (
+            re.compile(
+                "|".join(
+                    sorted(
+                        [*(re.escape(s) for s in self._raw_secrets), *(f"(?i:{re.escape(h)})" for h in ordered_hex_str)],
+                        key=len,
+                        reverse=True,
+                    )
+                )
+            )
+            if self._raw_secrets
+            else None
+        )
+        self._raw_latin1_regex: re.Pattern[str] | None = (
+            re.compile(
+                "|".join(
+                    sorted(
+                        [
+                            *(re.escape(b.decode("latin-1")) for b in self._raw_secret_bytes),
+                            *(f"(?i:{re.escape(h)})" for h in ordered_hex_str),
+                        ],
+                        key=len,
+                        reverse=True,
+                    )
+                )
+            )
+            if self._raw_secret_bytes
+            else None
+        )
 
     @property
     def has_secrets(self) -> bool:
@@ -242,6 +406,60 @@ class SecretScrubber:
             return match.group(1) + REDACTION_MARKER
         return match.group(0)
 
+    def _find_escaped_replacement_spans(
+        self, text: str, pattern: re.Pattern[str] | None, *, encode_decoded: str
+    ) -> list[tuple[int, int]]:
+        if "\\" not in text or not self._raw_secret_bytes:
+            return []
+        decoded, spans = unescape_with_spans(text)
+        if not spans:
+            return []
+        marker_ranges = _marker_spans_str(text)
+        hits: list[tuple[int, int]] = []
+        if pattern is not None:
+            for match in pattern.finditer(decoded):
+                m_start, m_end = match.span()
+                orig_start = spans[m_start][0]
+                orig_end = spans[m_end - 1][1]
+                if not _overlaps_any(orig_start, orig_end, marker_ranges):
+                    hits.append((orig_start, orig_end))
+        for match in _BASIC_AUTH_STR_RE.finditer(decoded):
+            tok = match.group(2)
+            if tok == REDACTION_MARKER:
+                continue
+            decoded_tok = _decode_basic_candidate(tok.encode(encode_decoded, errors="ignore"))
+            if decoded_tok is not None and any(sec in decoded_tok for sec in self._raw_secret_bytes):
+                m_start, m_end = match.span(2)
+                orig_start = spans[m_start][0]
+                orig_end = spans[m_end - 1][1]
+                if not _overlaps_any(orig_start, orig_end, marker_ranges):
+                    hits.append((orig_start, orig_end))
+        return _merge_spans(hits)
+
+    def _apply_str_spans(self, text: str, spans: list[tuple[int, int]]) -> str:
+        if not spans:
+            return text
+        parts: list[str] = []
+        pos = 0
+        for start, end in spans:
+            parts.append(text[pos:start])
+            parts.append(REDACTION_MARKER)
+            pos = end
+        parts.append(text[pos:])
+        return "".join(parts)
+
+    def _apply_bytes_spans(self, data: bytes, spans: list[tuple[int, int]]) -> bytes:
+        if not spans:
+            return data
+        parts: list[bytes] = []
+        pos = 0
+        for start, end in spans:
+            parts.append(data[pos:start])
+            parts.append(REDACTION_MARKER_BYTES)
+            pos = end
+        parts.append(data[pos:])
+        return b"".join(parts)
+
     def scrub_bytes(self, data: bytes) -> bytes:
         """Scrub secrets from arbitrary bytes without decoding the whole payload."""
         if not data or not self.has_secrets:
@@ -249,6 +467,20 @@ class SecretScrubber:
         out = data
         if self._bytes_regex is not None:
             out = self._bytes_regex.sub(REDACTION_MARKER_BYTES, out)
+        if b"\\" in out and self._raw_secret_bytes:
+            try:
+                text = out.decode("utf-8")
+            except UnicodeDecodeError:
+                spans = self._find_escaped_replacement_spans(
+                    out.decode("latin-1"), self._raw_latin1_regex, encode_decoded="latin-1"
+                )
+                out = self._apply_bytes_spans(out, spans)
+            else:
+                spans = self._find_escaped_replacement_spans(
+                    text, self._raw_str_regex, encode_decoded="utf-8"
+                )
+                if spans:
+                    out = self._apply_str_spans(text, spans).encode("utf-8")
         if self._raw_secret_bytes:
             out = _BASIC_AUTH_BYTES_RE.sub(self._scrub_basic_bytes_match, out)
         return out
@@ -260,6 +492,11 @@ class SecretScrubber:
         out = text
         if self._str_regex is not None:
             out = self._str_regex.sub(REDACTION_MARKER, out)
+        if "\\" in out and self._raw_secret_bytes:
+            spans = self._find_escaped_replacement_spans(
+                out, self._raw_str_regex, encode_decoded="utf-8"
+            )
+            out = self._apply_str_spans(out, spans)
         if self._raw_secret_bytes:
             out = _BASIC_AUTH_STR_RE.sub(self._scrub_basic_str_match, out)
         return out
@@ -270,7 +507,11 @@ class RollingScrubber:
 
     def __init__(self, scrubber: SecretScrubber) -> None:
         self.scrubber = scrubber
-        self._tail_len = max(0, scrubber.max_pattern_len - 1)
+        base_tail = max(0, scrubber.max_pattern_len - 1)
+        if scrubber._marker_in_secrets:
+            base_tail = max(base_tail, len(REDACTION_MARKER_BYTES))
+        self._tail_len = base_tail
+        self._max_escaped_hold = min(_MAX_ESCAPED_HOLD_CAP, max(64, scrubber.max_secret_len * 12))
         self._buf = b""
 
     def feed(self, chunk: bytes) -> bytes:
@@ -295,6 +536,22 @@ class RollingScrubber:
             match_len = len(scrubbed) - basic_match.start()
             if match_len <= _MAX_BASIC_HOLD_BYTES:
                 cutoff = min(cutoff, basic_match.start())
+
+        # Hold back when a backslash escape sequence (\uXXXX, \xXX, \/) is active in the
+        # trailing escaped-secret window so chunk-split escaped secrets are caught intact.
+        if self.scrubber.max_secret_len > 0:
+            win_start = max(0, len(scrubbed) - self._max_escaped_hold)
+            if b"\\" in scrubbed[win_start:]:
+                cutoff = min(cutoff, win_start)
+
+        # Never split an emitted REDACTION_MARKER across buffer boundaries when a secret
+        # is a substring of the marker itself.
+        if self.scrubber._marker_in_secrets and 0 < cutoff < len(scrubbed):
+            mlen = len(REDACTION_MARKER_BYTES)
+            search_from = max(0, cutoff - mlen + 1)
+            idx = scrubbed.find(REDACTION_MARKER_BYTES, search_from, cutoff + mlen - 1)
+            if idx != -1 and idx < cutoff < idx + mlen:
+                cutoff = idx
 
         self._buf = scrubbed[cutoff:]
         return scrubbed[:cutoff]
@@ -376,6 +633,8 @@ class Vault:
         """
         self.env_real_exists = self.env_real_path.is_file()
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(self.state_dir, 0o700)
         ensure_gitignore(self.root_dir)
 
         if not self.env_real_exists:

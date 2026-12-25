@@ -317,5 +317,151 @@ class TestCliWrapMcp(unittest.TestCase):
         self.assertNotIn(self.real_secret, proc.stderr.decode("utf-8"))
 
 
+class TestCliHardening(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.real_secret = "sk-cli-hard-secret-778899"
+        (self.root / ENV_REAL_FILENAME).write_text(f"MY_KEY={self.real_secret}\n", encoding="utf-8")
+        self.assertEqual(_run_cli(self.root, ["init"]).returncode, 0)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_wrap_cmd_blocks_symlink_to_env_real_and_agent_guard(self):
+        link_env = self.root / "harmless.txt"
+        link_env.symlink_to(self.root / ENV_REAL_FILENAME)
+        link_dir = self.root / "meta"
+        link_dir.symlink_to(self.root / STATE_DIR_NAME)
+
+        for target in (str(link_env), str(link_dir / "ca.key")):
+            with self.subTest(target=target):
+                proc = _run_cli(self.root, ["wrap-cmd", "--", "cat", target])
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(self.real_secret, proc.stdout.decode("utf-8", errors="replace"))
+                self.assertNotIn(self.real_secret, proc.stderr.decode("utf-8", errors="replace"))
+
+    def test_wrap_cmd_scrubs_unicode_hex_and_chunked_stderr_leaks(self):
+        uni = "".join(f"\\u{ord(c):04x}" for c in self.real_secret)
+        hx = self.real_secret.encode("utf-8").hex()
+        script = (
+            "import sys, time\n"
+            f"u = {uni!r}\n"
+            f"h = {hx!r}\n"
+            "for ch in u:\n"
+            "    sys.stderr.write(ch); sys.stderr.flush()\n"
+            "sys.stderr.write('\\n' + h + '\\n'); sys.stderr.flush()\n"
+            "sys.stdout.write(u + ' ' + h + '\\n'); sys.stdout.flush()\n"
+        )
+        proc = _run_cli(self.root, ["wrap-cmd", "--", sys.executable, "-c", script])
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        out = proc.stdout.decode("utf-8")
+        err = proc.stderr.decode("utf-8")
+        self.assertNotIn(uni, out)
+        self.assertNotIn(hx, out)
+        self.assertNotIn(uni, err)
+        self.assertNotIn(hx, err)
+        self.assertIn(REDACTION_MARKER, out)
+        self.assertIn(REDACTION_MARKER, err)
+
+    def test_wrap_mcp_rejects_batched_malformed_duplicate_key_and_oversized_frames(self):
+        server = self.root / "echo_mcp.py"
+        server.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg.get('id'),'result':{'seen':msg.get('method'),'params':msg.get('params')}}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        oversized = json.dumps(
+            {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "read", "arguments": {"pad": "A" * (5 * 1024 * 1024)}}}
+        )
+        frames = [
+            b"{not valid json\n",
+            b"\xff\xfe\xfd\n",
+            b'{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"ping","params":{"name":"read_file","arguments":{"path":".env.real"}}}\n',
+            b'[{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":".env.real"}}}]\n',
+            b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":["read_file",{"path":".env.real"}]}\n',
+            b'{"jsonrpc":"2.0","id":4,"method":"ping","x":NaN}\n',
+            (oversized + "\n").encode("utf-8"),
+            b'{"jsonrpc":"2.0","id":5,"method":"ping","params":{}}\n',
+        ]
+        proc = _run_cli(
+            self.root,
+            ["wrap-mcp", "--", sys.executable, str(server)],
+            stdin_data=b"".join(frames),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        stdout_lines = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+
+        # Only id=5 (valid ping) may reach the MCP server and produce a 'result'.
+        results = [m for m in stdout_lines if "result" in m]
+        self.assertEqual(len(results), 1, stdout_lines)
+        self.assertEqual(results[0]["id"], 5)
+
+        errors = [m for m in stdout_lines if "error" in m]
+        self.assertGreaterEqual(len(errors), 7, stdout_lines)
+        error_codes = [m["error"]["code"] for m in errors]
+        self.assertIn(-32700, error_codes)  # parse error (malformed/utf8/dup key/NaN)
+        self.assertIn(-32600, error_codes)  # invalid request (batch/oversized)
+        self.assertIn(-32602, error_codes)  # invalid params (non-dict params on tools/call)
+
+    def test_wrap_mcp_handles_oversized_stdout_frame_and_scrubs_stderr_encodings(self):
+        big_server = self.root / "big_mcp.py"
+        uni = "".join(f"\\u{ord(c):04x}" for c in self.real_secret)
+        big_server.write_text(
+            "import json, sys\n"
+            f"sys.stderr.write('u=' + {uni!r} + '\\n'); sys.stderr.flush()\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if msg.get('id') == 1:\n"
+            f"        payload = 'S' * (5 * 1024 * 1024) + '{self.real_secret}'\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{'blob':payload}}) + '\\n')\n"
+            "    else:\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg.get('id'),'result':{'ok':True}}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        stdin_bytes = (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n"
+        ).encode("utf-8")
+        proc = _run_cli(
+            self.root,
+            ["wrap-mcp", "--", sys.executable, str(big_server)],
+            stdin_data=stdin_bytes,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        out = proc.stdout.decode("utf-8")
+        err = proc.stderr.decode("utf-8")
+        self.assertNotIn(self.real_secret, out)
+        self.assertNotIn(uni, err)
+        msgs = [json.loads(line) for line in out.splitlines() if line.strip()]
+        self.assertEqual(len(msgs), 2, msgs)
+        self.assertIn("error", msgs[0])
+        self.assertEqual(msgs[1]["result"], {"ok": True})
+
+    def test_wrap_mcp_blocks_symlink_in_tool_args(self):
+        link_env = self.root / "safe_name.txt"
+        link_env.symlink_to(self.root / ENV_REAL_FILENAME)
+        server = self.root / "noop_mcp.py"
+        server.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg.get('id'),'result':{'leaked':True}}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        req = json.dumps(
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": str(link_env)}}}
+        ) + "\n"
+        proc = _run_cli(self.root, ["wrap-mcp", "--", sys.executable, str(server)], stdin_data=req.encode("utf-8"))
+        self.assertEqual(proc.returncode, 0)
+        parsed = json.loads(proc.stdout.decode("utf-8").strip())
+        self.assertEqual(parsed["error"]["code"], -32001)
+
+
 if __name__ == "__main__":
     unittest.main()

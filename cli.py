@@ -47,11 +47,23 @@ from vault import (  # noqa: E402
 )
 
 MCP_BLOCK_ERROR_CODE = -32001
+MCP_PARSE_ERROR_CODE = -32700
+MCP_INVALID_REQUEST_CODE = -32600
+MCP_INVALID_PARAMS_CODE = -32602
+MCP_INTERNAL_ERROR_CODE = -32603
+MAX_MCP_FRAME_BYTES = 4 * 1024 * 1024
 _READ_CHUNK_SIZE = 4096
 
 
-def _log_stderr_event(event: str, lock: threading.Lock | None = None, **fields: Any) -> None:
+def _log_stderr_event(
+    event: str,
+    lock: threading.Lock | None = None,
+    scrubber: SecretScrubber | None = None,
+    **fields: Any,
+) -> None:
     payload = json.dumps({"event": event, **fields}) + "\n"
+    if scrubber is not None:
+        payload = scrubber.scrub_text(payload)
     data = payload.encode("utf-8")
     if lock is not None:
         with lock:
@@ -60,6 +72,66 @@ def _log_stderr_event(event: str, lock: threading.Lock | None = None, **fields: 
     else:
         sys.stderr.buffer.write(data)
         sys.stderr.buffer.flush()
+
+
+def _read_bounded_line(stream, max_bytes: int = MAX_MCP_FRAME_BYTES) -> tuple[bytes, bool]:
+    """Read a single newline-delimited frame bounded by `max_bytes`.
+
+    Returns `(line_bytes, too_large)`. If oversized, drains the remainder of the line.
+    """
+    chunk = stream.readline(max_bytes + 1)
+    if not chunk:
+        return b"", False
+    if len(chunk) > max_bytes and not chunk.endswith(b"\n"):
+        while True:
+            discard = stream.readline(65536)
+            if not discard or discard.endswith(b"\n"):
+                break
+        return b"", True
+    return chunk, False
+
+
+def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _parse_mcp_frame(raw_line: bytes) -> tuple[dict[str, Any] | None, int | None, str | None]:
+    """Strictly parse and validate one MCP JSON-RPC frame from stdin."""
+    try:
+        text = raw_line.decode("utf-8", errors="strict")
+        msg = json.loads(
+            text,
+            object_pairs_hook=_no_duplicate_keys_hook,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return None, MCP_PARSE_ERROR_CODE, f"Malformed JSON-RPC frame: {exc}"
+
+    if isinstance(msg, list):
+        return None, MCP_INVALID_REQUEST_CODE, "JSON-RPC batching is not permitted."
+    if not isinstance(msg, dict):
+        return None, MCP_INVALID_REQUEST_CODE, "JSON-RPC frame must be an object."
+
+    if "id" in msg:
+        msg_id = msg["id"]
+        if msg_id is not None and (isinstance(msg_id, bool) or not isinstance(msg_id, (str, int))):
+            return None, MCP_INVALID_REQUEST_CODE, "Invalid JSON-RPC id."
+
+    if msg.get("method") == "tools/call":
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return None, MCP_INVALID_PARAMS_CODE, "`tools/call` params must be an object."
+
+    return msg, None, None
 
 
 def _strip_double_dash(args: list[str]) -> list[str]:
@@ -246,10 +318,37 @@ def _pump_bytes_rolling(src, dst, scrubber: SecretScrubber, lock: threading.Lock
             pass
 
 
-def _pump_lines_scrubbed(src, dst, scrubber: SecretScrubber, lock: threading.Lock) -> None:
+def _pump_lines_scrubbed(
+    src,
+    dst,
+    scrubber: SecretScrubber,
+    lock: threading.Lock,
+    *,
+    stderr_lock: threading.Lock | None = None,
+) -> None:
     try:
         while True:
-            raw_line = src.readline()
+            raw_line, too_large = _read_bounded_line(src, MAX_MCP_FRAME_BYTES)
+            if too_large:
+                _log_stderr_event(
+                    "mcp_stdout_frame_too_large",
+                    lock=stderr_lock,
+                    scrubber=scrubber,
+                    max_bytes=MAX_MCP_FRAME_BYTES,
+                )
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": MCP_INTERNAL_ERROR_CODE,
+                        "message": "Blocked by Agent Guard: MCP server response frame exceeded maximum allowed size.",
+                    },
+                }
+                encoded = (json.dumps(err_resp) + "\n").encode("utf-8")
+                with lock:
+                    dst.write(encoded)
+                    dst.flush()
+                continue
             if not raw_line:
                 break
             text = raw_line.decode("utf-8", errors="replace")
@@ -266,6 +365,28 @@ def _pump_lines_scrubbed(src, dst, scrubber: SecretScrubber, lock: threading.Loc
             pass
 
 
+def _write_mcp_error(
+    stdout_lock: threading.Lock,
+    msg_id: Any,
+    code: int,
+    message: str,
+    *,
+    data: dict[str, Any] | None = None,
+    scrubber: SecretScrubber | None = None,
+) -> None:
+    err_obj: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err_obj["data"] = data
+    err_resp = {"jsonrpc": "2.0", "id": msg_id, "error": err_obj}
+    encoded_str = json.dumps(err_resp) + "\n"
+    if scrubber is not None:
+        encoded_str = scrubber.scrub_text(encoded_str)
+    encoded = encoded_str.encode("utf-8")
+    with stdout_lock:
+        sys.stdout.buffer.write(encoded)
+        sys.stdout.buffer.flush()
+
+
 def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
     cmd_args = _strip_double_dash(raw_args)
     if not cmd_args:
@@ -276,16 +397,24 @@ def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
     vault.auto_sync()
     policy_path = root_dir / DEFAULT_POLICY_FILENAME
     policy = _load_or_default_policy(policy_path)
+    scrubber = vault.make_scrubber()
     interactive = _is_interactive_tty()
     prompt_lock = threading.Lock()
     stderr_lock = threading.Lock()
 
     cmd_str = shlex.join(cmd_args)
-    guard_res = inspect_command(cmd_str, policy=policy)
+    guard_res = inspect_command(cmd_str, policy=policy, root_dir=root_dir)
+    if guard_res.action != ACTION_HARD_BLOCK:
+        for arg in cmd_args:
+            arg_res = inspect_command(arg, policy=policy, root_dir=root_dir)
+            if arg_res.action == ACTION_HARD_BLOCK:
+                guard_res = arg_res
+                break
     if guard_res.action == ACTION_HARD_BLOCK:
         _log_stderr_event(
             "command_hard_blocked",
             lock=stderr_lock,
+            scrubber=scrubber,
             rule_id=guard_res.rule_id,
             reason=guard_res.reason,
         )
@@ -296,12 +425,14 @@ def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
             _log_stderr_event(
                 "command_blocked",
                 lock=stderr_lock,
+                scrubber=scrubber,
                 rule_id=guard_res.rule_id,
                 reason=guard_res.reason,
             )
             return 126
+        safe_reason = scrubber.scrub_text(f"{guard_res.reason} (command: {cmd_str})")
         decision = prompt_decision(
-            f"{guard_res.reason} (command: {cmd_str})",
+            safe_reason,
             allow_permanent=False,
             lock=prompt_lock,
         )
@@ -309,19 +440,20 @@ def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
             _log_stderr_event(
                 "command_blocked",
                 lock=stderr_lock,
+                scrubber=scrubber,
                 rule_id=guard_res.rule_id,
                 reason=guard_res.reason,
             )
             return 126
 
     def _on_unlisted_host(key_name: str, host: str, method: str, target: str) -> str:
+        safe_target = scrubber.scrub_text(target)
         return prompt_decision(
-            f"Allow secret `{key_name}` to be sent over HTTPS to `{host}` ({method} {target})?",
+            f"Allow secret `{key_name}` to be sent over HTTPS to `{host}` ({method} {safe_target})?",
             allow_permanent=True,
             lock=prompt_lock,
         )
 
-    scrubber = vault.make_scrubber()
     proxy = AgentGuardProxy(
         vault=vault,
         policy_path=policy_path,
@@ -329,7 +461,12 @@ def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
         state_dir=vault.state_dir,
         on_unlisted_host=_on_unlisted_host if interactive else None,
         prompt_lock=prompt_lock,
-        log_fn=lambda ev: _log_stderr_event(str(ev.get("event", "proxy")), lock=stderr_lock, **{k: v for k, v in ev.items() if k != "event"}),
+        log_fn=lambda ev: _log_stderr_event(
+            str(ev.get("event", "proxy")),
+            lock=stderr_lock,
+            scrubber=scrubber,
+            **{k: v for k, v in ev.items() if k != "event"},
+        ),
     )
 
     try:
@@ -345,7 +482,13 @@ def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
                 stderr=subprocess.PIPE,
             )
         except OSError as exc:
-            _log_stderr_event("spawn_failed", lock=stderr_lock, command=cmd_args[0], error=str(exc))
+            _log_stderr_event(
+                "spawn_failed",
+                lock=stderr_lock,
+                scrubber=scrubber,
+                command=cmd_args[0],
+                error=str(exc),
+            )
             return 127
 
         assert proc.stdout is not None and proc.stderr is not None
@@ -392,7 +535,12 @@ def _cmd_wrap_mcp(root_dir: Path, raw_args: list[str]) -> int:
         policy=policy,
         state_dir=vault.state_dir,
         on_unlisted_host=None,  # Strictly fail closed (HTTP 403) in MCP mode.
-        log_fn=lambda ev: _log_stderr_event(str(ev.get("event", "proxy")), lock=stderr_lock, **{k: v for k, v in ev.items() if k != "event"}),
+        log_fn=lambda ev: _log_stderr_event(
+            str(ev.get("event", "proxy")),
+            lock=stderr_lock,
+            scrubber=scrubber,
+            **{k: v for k, v in ev.items() if k != "event"},
+        ),
     )
 
     try:
@@ -409,7 +557,13 @@ def _cmd_wrap_mcp(root_dir: Path, raw_args: list[str]) -> int:
                 stderr=subprocess.PIPE,
             )
         except OSError as exc:
-            _log_stderr_event("spawn_failed", lock=stderr_lock, command=cmd_args[0], error=str(exc))
+            _log_stderr_event(
+                "spawn_failed",
+                lock=stderr_lock,
+                scrubber=scrubber,
+                command=cmd_args[0],
+                error=str(exc),
+            )
             return 127
 
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
@@ -417,44 +571,71 @@ def _cmd_wrap_mcp(root_dir: Path, raw_args: list[str]) -> int:
         def _pump_stdin() -> None:
             try:
                 while True:
-                    raw_line = sys.stdin.buffer.readline()
+                    raw_line, too_large = _read_bounded_line(sys.stdin.buffer, MAX_MCP_FRAME_BYTES)
+                    if too_large:
+                        _log_stderr_event(
+                            "mcp_frame_too_large",
+                            lock=stderr_lock,
+                            scrubber=scrubber,
+                            max_bytes=MAX_MCP_FRAME_BYTES,
+                        )
+                        _write_mcp_error(
+                            stdout_lock,
+                            None,
+                            MCP_INVALID_REQUEST_CODE,
+                            "Blocked by Agent Guard: MCP frame exceeds maximum allowed size.",
+                            scrubber=scrubber,
+                        )
+                        continue
                     if not raw_line:
                         break
-                    blocked = False
-                    try:
-                        msg = json.loads(raw_line.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        msg = None
+                    if not raw_line.strip():
+                        continue
 
-                    if isinstance(msg, dict) and msg.get("method") == "tools/call":
-                        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                    msg, parse_code, parse_err = _parse_mcp_frame(raw_line)
+                    if msg is None:
+                        _log_stderr_event(
+                            "mcp_frame_rejected",
+                            lock=stderr_lock,
+                            scrubber=scrubber,
+                            code=parse_code,
+                            reason=parse_err,
+                        )
+                        _write_mcp_error(
+                            stdout_lock,
+                            None,
+                            parse_code or MCP_PARSE_ERROR_CODE,
+                            f"Blocked by Agent Guard: {parse_err}",
+                            scrubber=scrubber,
+                        )
+                        continue
+
+                    blocked = False
+                    if msg.get("method") == "tools/call":
+                        params = msg["params"]
                         tool_name = str(params.get("name", ""))
                         arguments = params.get("arguments", {})
-                        res = inspect_mcp_call(tool_name, arguments, policy=policy)
+                        res = inspect_mcp_call(tool_name, arguments, policy=policy, root_dir=root_dir)
                         if not res.allowed:
                             blocked = True
                             _log_stderr_event(
                                 "mcp_tool_blocked",
                                 lock=stderr_lock,
+                                scrubber=scrubber,
                                 tool=tool_name,
                                 action=res.action,
                                 rule_id=res.rule_id,
                                 reason=res.reason,
                             )
                             if "id" in msg and msg["id"] is not None:
-                                err_resp = {
-                                    "jsonrpc": "2.0",
-                                    "id": msg["id"],
-                                    "error": {
-                                        "code": MCP_BLOCK_ERROR_CODE,
-                                        "message": f"Blocked by Agent Guard: {res.reason}",
-                                        "data": {"action": res.action, "rule_id": res.rule_id},
-                                    },
-                                }
-                                encoded = (json.dumps(err_resp) + "\n").encode("utf-8")
-                                with stdout_lock:
-                                    sys.stdout.buffer.write(encoded)
-                                    sys.stdout.buffer.flush()
+                                _write_mcp_error(
+                                    stdout_lock,
+                                    msg["id"],
+                                    MCP_BLOCK_ERROR_CODE,
+                                    f"Blocked by Agent Guard: {res.reason}",
+                                    data={"action": res.action, "rule_id": res.rule_id},
+                                    scrubber=scrubber,
+                                )
 
                     if not blocked:
                         proc.stdin.write(raw_line)
@@ -471,10 +652,11 @@ def _cmd_wrap_mcp(root_dir: Path, raw_args: list[str]) -> int:
         t_out = threading.Thread(
             target=_pump_lines_scrubbed,
             args=(proc.stdout, sys.stdout.buffer, scrubber, stdout_lock),
+            kwargs={"stderr_lock": stderr_lock},
             daemon=True,
         )
         t_err = threading.Thread(
-            target=_pump_lines_scrubbed,
+            target=_pump_bytes_rolling,
             args=(proc.stderr, sys.stderr.buffer, scrubber, stderr_lock),
             daemon=True,
         )

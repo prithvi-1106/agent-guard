@@ -420,5 +420,112 @@ class TestRollingScrubber(unittest.TestCase):
         self.assertEqual(parsed["result"]["data"], REDACTION_MARKER)
 
 
+class TestSecretScrubberHardening(unittest.TestCase):
+    def test_scrubs_json_unicode_escapes_full_partial_upper_and_surrogates(self):
+        secret = "sk-live/uni=1234"
+        scrubber = SecretScrubber([secret])
+
+        full_lower = "".join(f"\\u{ord(c):04x}" for c in secret)
+        full_upper = "".join(f"\\u{ord(c):04X}" for c in secret)
+        partial = f"sk-\\u006cive\\/uni\\u003d1234"
+        hex_esc = "".join(f"\\x{ord(c):02x}" for c in secret)
+
+        for variant in (full_lower, full_upper, partial, hex_esc):
+            with self.subTest(variant=variant):
+                payload = f'{{"token": "{variant}"}}'
+                out = scrubber.scrub_text(payload)
+                self.assertEqual(out, f'{{"token": "{REDACTION_MARKER}"}}')
+                parsed = json.loads(out)
+                self.assertEqual(parsed["token"], REDACTION_MARKER)
+
+        # Non-ASCII secret escaped with ensure_ascii=True
+        non_ascii = "cl\u00e9-s\u00e9cret-\U0001f511"
+        sc_na = SecretScrubber([non_ascii])
+        dumped = json.dumps({"k": non_ascii}, ensure_ascii=True)
+        out_na = sc_na.scrub_text(dumped)
+        self.assertEqual(json.loads(out_na)["k"], REDACTION_MARKER)
+
+        # Raw bytes path with \u00XX and \xXX
+        out_b = scrubber.scrub_bytes(f'{{"token": "{full_lower}"}}'.encode("utf-8"))
+        self.assertEqual(out_b, f'{{"token": "{REDACTION_MARKER}"}}'.encode("utf-8"))
+
+    def test_scrubs_hex_encoded_secret_lower_upper_and_mixed(self):
+        secret = "sk-hex-secret-99"
+        scrubber = SecretScrubber([secret])
+        hx_lower = secret.encode("utf-8").hex()
+        hx_upper = hx_lower.upper()
+        hx_mixed = "".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(hx_lower))
+
+        for variant in (hx_lower, hx_upper, hx_mixed):
+            with self.subTest(variant=variant):
+                self.assertEqual(
+                    scrubber.scrub_text(f"hex={variant}&ok=1"),
+                    f"hex={REDACTION_MARKER}&ok=1",
+                )
+                self.assertEqual(
+                    scrubber.scrub_bytes(f"hex={variant}".encode("ascii")),
+                    f"hex={REDACTION_MARKER}".encode("ascii"),
+                )
+
+    def test_rolling_scrubber_catches_unicode_escaped_and_hex_split_across_1_byte_chunks(self):
+        secret = "sk-split-esc-42!"
+        uni = "".join(f"\\u{ord(c):04x}" for c in secret)
+        hx = secret.encode("utf-8").hex()
+        scrubber = SecretScrubber([secret])
+        rolling = RollingScrubber(scrubber)
+
+        payload = f"a|{uni}|b|{hx}|c".encode("utf-8")
+        out_chunks = []
+        for i in range(len(payload)):
+            out_chunks.append(rolling.feed(payload[i : i + 1]))
+        out_chunks.append(rolling.flush())
+        result = b"".join(out_chunks).decode("utf-8")
+        self.assertEqual(result, f"a|{REDACTION_MARKER}|b|{REDACTION_MARKER}|c")
+
+    def test_rolling_scrubber_catches_large_basic_auth_over_1024_bytes_split_across_chunks(self):
+        secret = "super-secret-long-basic-999"
+        creds = ("u" * 1200) + ":" + secret
+        b64 = base64.b64encode(creds.encode("utf-8")).decode("ascii")
+        self.assertGreater(len(b64), 1500)
+
+        rolling = RollingScrubber(SecretScrubber([secret]))
+        payload = f"Authorization: Basic {b64}\r\ndone".encode("utf-8")
+        split_at = len("Authorization: Basic ") + 200
+        out = rolling.feed(payload[:split_at])
+        out += rolling.feed(payload[split_at:])
+        out += rolling.flush()
+        text = out.decode("utf-8")
+        self.assertNotIn(b64, text)
+        self.assertNotIn(secret, text)
+        self.assertIn(REDACTION_MARKER, text)
+        self.assertTrue(text.endswith("\r\ndone"))
+
+    def test_rolling_scrubber_does_not_recursively_expand_marker_when_secret_in_marker(self):
+        rolling = RollingScrubber(SecretScrubber(["AGENT"]))
+        out = rolling.feed(b"x AGENT y" * 5) + rolling.flush()
+        self.assertEqual(out.decode("utf-8"), f"x {REDACTION_MARKER} y" * 5)
+
+    def test_scrubs_urlsafe_basic_auth_containing_dash_and_underscore(self):
+        secret = ">>>???>?secret"
+        creds = f"user:{secret}".encode("utf-8")
+        urlsafe_b64 = base64.urlsafe_b64encode(creds).decode("ascii")
+        self.assertTrue("-" in urlsafe_b64 or "_" in urlsafe_b64)
+        scrubber = SecretScrubber([secret])
+        out = scrubber.scrub_text(f"Authorization: Basic {urlsafe_b64}")
+        self.assertNotIn(urlsafe_b64, out)
+        self.assertIn(REDACTION_MARKER, out)
+
+    def test_scrubs_json_escaped_slash_in_basic_auth(self):
+        secret = "???>>>secret"
+        b64 = base64.b64encode(f"u:{secret}".encode("utf-8")).decode("ascii")
+        self.assertIn("/", b64)
+        escaped_b64 = b64.replace("/", r"\/")
+        scrubber = SecretScrubber([secret])
+        out = scrubber.scrub_text(f'{{"h": "Basic {escaped_b64}"}}')
+        self.assertNotIn(escaped_b64, out)
+        self.assertNotIn(b64, out)
+        self.assertIn(REDACTION_MARKER, out)
+
+
 if __name__ == "__main__":
     unittest.main()

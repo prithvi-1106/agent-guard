@@ -23,7 +23,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from guard import DEFAULT_POLICY_FILENAME, add_allowed_host, default_policy, load_policy
-from vault import FAKE_TOKEN_PREFIX, RollingScrubber, SecretScrubber, Vault
+from vault import (
+    FAKE_TOKEN_PREFIX,
+    RollingScrubber,
+    SecretScrubber,
+    Vault,
+    decode_basic_token,
+    unescape_with_spans,
+)
 
 CA_CERT_FILENAME = "ca.crt"
 CA_KEY_FILENAME = "ca.key"
@@ -37,6 +44,11 @@ _EXPIRY_LEEWAY_SECONDS = 3600
 
 _FAKE_TOKEN_PATTERN = re.compile(r"ag_fake_[a-z0-9_]+_[0-9a-f]{12}")
 _BASIC_HEADER_RE = re.compile(r"(?i)^(basic\s+)([A-Za-z0-9+/=_-]+)\s*$")
+_DNS_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$"
+)
+_BAD_AUTHORITY_CHARS = frozenset("@/\\?#,; \t\r\n")
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _HOP_BY_HOP_REQUEST_HEADERS = frozenset(
     {"connection", "proxy-connection", "proxy-authorization", "keep-alive", "transfer-encoding", "content-length"}
 )
@@ -107,27 +119,86 @@ def _normalize_host(host: str) -> str:
     h = host.strip().lower()
     if h.startswith("[") and h.endswith("]"):
         h = h[1:-1]
-    return h.rstrip(".")
+    if h.endswith(".") and not h.endswith(".."):
+        h = h[:-1]
+    try:
+        return ipaddress.ip_address(h).compressed
+    except ValueError:
+        return h
+
+
+def _validate_and_normalize_host(raw_host: str) -> str:
+    text = raw_host.strip().lower()
+    if not text:
+        raise ValueError("Empty host.")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _BAD_AUTHORITY_CHARS for ch in text):
+        raise ValueError(f"Invalid characters in host: {raw_host!r}")
+    if text.endswith(".."):
+        raise ValueError(f"Invalid trailing dots in host: {raw_host!r}")
+
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1]
+        try:
+            ip = ipaddress.ip_address(inner)
+        except ValueError as exc:
+            raise ValueError(f"Invalid IPv6 host literal: {raw_host!r}") from exc
+        if ip.version != 6:
+            raise ValueError(f"Bracketed host must be IPv6: {raw_host!r}")
+        return ip.compressed
+
+    if text.endswith("."):
+        text = text[:-1]
+    if not text or len(text) > 253:
+        raise ValueError(f"Invalid host length: {raw_host!r}")
+
+    try:
+        return ipaddress.ip_address(text).compressed
+    except ValueError:
+        pass
+
+    if not _DNS_HOSTNAME_RE.match(text):
+        raise ValueError(f"Invalid hostname: {raw_host!r}")
+    return text
+
+
+def _parse_port(port_text: str) -> int:
+    if not port_text or not port_text.isdigit():
+        raise ValueError(f"Invalid port: {port_text!r}")
+    port = int(port_text)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range: {port}")
+    return port
 
 
 def _parse_host_port(authority: str, default_port: int) -> tuple[str, int]:
     text = authority.strip()
     if not text:
         raise ValueError("Empty authority")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _BAD_AUTHORITY_CHARS for ch in text):
+        raise ValueError(f"Invalid authority: {authority!r}")
+
     if text.startswith("["):
         end = text.find("]")
         if end == -1:
             raise ValueError(f"Invalid IPv6 authority: {authority}")
-        host = _normalize_host(text[1:end])
+        bracketed_host = text[: end + 1]
         rest = text[end + 1 :]
-        if rest.startswith(":"):
-            return host, int(rest[1:])
-        return host, default_port
+        if not rest:
+            port = _parse_port(str(default_port))
+        elif rest.startswith(":"):
+            port = _parse_port(rest[1:])
+        else:
+            raise ValueError(f"Invalid trailing characters after IPv6 authority: {authority!r}")
+        host = _validate_and_normalize_host(bracketed_host)
+        return host, port
+
     if ":" in text:
-        host_part, port_part = text.rsplit(":", 1)
-        if port_part.isdigit():
-            return _normalize_host(host_part), int(port_part)
-    return _normalize_host(text), default_port
+        if text.count(":") != 1:
+            raise ValueError(f"IPv6 address must be bracketed: {authority!r}")
+        host_part, port_part = text.split(":", 1)
+        return _validate_and_normalize_host(host_part), _parse_port(port_part)
+
+    return _validate_and_normalize_host(text), _parse_port(str(default_port))
 
 
 def _safe_host_filename(host: str) -> str:
@@ -360,9 +431,7 @@ class CertAuthority:
 
     def get_or_create_leaf_cert(self, host: str) -> tuple[Path, Path]:
         """Return cached (cert_path, key_path) for `host`, minting it if missing/expired."""
-        normalized = _normalize_host(host)
-        if not normalized:
-            raise ValueError("Host must not be empty.")
+        normalized = _validate_and_normalize_host(host)
         self.ensure_ca()
 
         safe_name = _safe_host_filename(normalized)
@@ -590,24 +659,46 @@ def _iter_chunked_body(reader):
 
 
 def _read_request_body(reader, headers: list[tuple[str, str]]) -> bytes:
-    te = (_get_header(headers, "transfer-encoding") or "").lower()
-    if "chunked" in te:
+    te_values = [v.lower() for v in _get_headers_all(headers, "transfer-encoding") if v.strip()]
+    cl_values = _get_headers_all(headers, "content-length")
+    if te_values and cl_values:
+        raise ValueError("Conflicting Transfer-Encoding and Content-Length headers.")
+    if any("chunked" in te for te in te_values):
         return _read_chunked_body(reader)
-    cl = _get_header(headers, "content-length")
-    if cl is not None:
-        try:
-            length = int(cl.strip())
-        except ValueError:
-            length = 0
+    if cl_values:
+        parsed_lengths: set[int] = set()
+        for raw_cl in cl_values:
+            for part in raw_cl.split(","):
+                text = part.strip()
+                if not text or not text.isdigit():
+                    raise ValueError(f"Invalid Content-Length header: {raw_cl!r}")
+                parsed_lengths.add(int(text))
+        if len(parsed_lengths) != 1:
+            raise ValueError("Conflicting Content-Length headers.")
+        length = next(iter(parsed_lengths))
         if length > 0:
             return reader.read(length)
     return b""
 
 
-def _write_http_error(sock: socket.socket, status: int, reason: str, message: str) -> None:
+def _write_http_error(
+    sock: socket.socket,
+    status: int,
+    reason: str,
+    message: str,
+    *,
+    error_code: str | None = None,
+) -> None:
+    if error_code is None:
+        if status >= 500:
+            error_code = "upstream_error"
+        elif status == 400:
+            error_code = "bad_request"
+        else:
+            error_code = "blocked_by_agent_guard"
     body = json.dumps(
         {
-            "error": "blocked_by_agent_guard",
+            "error": error_code,
             "status": status,
             "message": message,
         }
@@ -630,13 +721,16 @@ def _decode_basic_credentials(value: str) -> tuple[str, str] | None:
     if not match:
         return None
     prefix, token = match.group(1), match.group(2)
-    padded = token + ("=" * (-len(token) % 4))
-    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+    raw = decode_basic_token(token.encode("ascii", errors="ignore"))
+    if raw is None:
+        return None
+    try:
+        return prefix, raw.decode("utf-8")
+    except UnicodeDecodeError:
         try:
-            return prefix, decoder(padded).decode("utf-8")
+            return prefix, raw.decode("latin-1")
         except Exception:
-            continue
-    return None
+            return None
 
 
 def _make_decompressor(content_encoding: str):
@@ -785,8 +879,18 @@ class AgentGuardProxy:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.stop()
 
+    def _scrub_log_value(self, value: Any, scrubber: SecretScrubber) -> Any:
+        if isinstance(value, str):
+            return scrubber.scrub_text(value)
+        if isinstance(value, dict):
+            return {k: self._scrub_log_value(v, scrubber) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._scrub_log_value(v, scrubber) for v in value]
+        return value
+
     def _log(self, event: str, **fields: Any) -> None:
-        payload = {"event": event, **fields}
+        scrubber = self.vault.make_scrubber()
+        payload = {"event": event, **{k: self._scrub_log_value(v, scrubber) for k, v in fields.items()}}
         try:
             self._log_fn(payload)
         except Exception:
@@ -815,7 +919,12 @@ class AgentGuardProxy:
                     hosts.append(norm)
 
     def _find_fake_tokens_in_request(
-        self, target: str, headers: list[tuple[str, str]], body: bytes
+        self,
+        target: str,
+        headers: list[tuple[str, str]],
+        body: bytes,
+        *,
+        include_encoded: bool = False,
     ) -> tuple[list[str], bool]:
         """Return (known_fake_tokens_in_order, found_any_fake_marker)."""
         found: list[str] = []
@@ -824,22 +933,32 @@ class AgentGuardProxy:
 
         def _scan_str(text: str) -> None:
             nonlocal found_any
-            if FAKE_TOKEN_PREFIX in text:
-                found_any = True
-                for fake in self.vault.fake_to_real:
-                    if fake in text and fake not in seen:
-                        seen.add(fake)
-                        found.append(fake)
-                if _FAKE_TOKEN_PATTERN.search(text):
+            candidates = [text]
+            if include_encoded:
+                unquoted = urllib.parse.unquote(text)
+                if unquoted != text:
+                    candidates.append(unquoted)
+                if "\\" in text:
+                    unesc, _ = unescape_with_spans(text)
+                    if unesc != text:
+                        candidates.append(unesc)
+            for cand in candidates:
+                if FAKE_TOKEN_PREFIX in cand:
                     found_any = True
+                    for fake in self.vault.fake_to_real:
+                        if fake in cand and fake not in seen:
+                            seen.add(fake)
+                            found.append(fake)
+                    if _FAKE_TOKEN_PATTERN.search(cand):
+                        found_any = True
 
         _scan_str(target)
         for name, value in headers:
+            _scan_str(name)
             _scan_str(value)
-            if name.lower() == "authorization":
-                decoded = _decode_basic_credentials(value)
-                if decoded is not None:
-                    _scan_str(decoded[1])
+            decoded = _decode_basic_credentials(value)
+            if decoded is not None:
+                _scan_str(decoded[1])
         if body:
             _scan_str(body.decode("latin-1"))
 
@@ -902,7 +1021,10 @@ class AgentGuardProxy:
         new_target = target
         for fake in fake_tokens:
             real = self.vault.fake_to_real[fake]
-            new_target = new_target.replace(fake, real)
+            if fake in new_target:
+                if "\r" in real or "\n" in real:
+                    raise ValueError("Refusing to swap multiline secret into request target.")
+                new_target = new_target.replace(fake, real)
 
         extra_scrub_values: list[str] = []
         new_headers: list[tuple[str, str]] = []
@@ -911,24 +1033,30 @@ class AgentGuardProxy:
             changed = False
             for fake in fake_tokens:
                 if fake in new_val:
-                    new_val = new_val.replace(fake, self.vault.fake_to_real[fake])
+                    real = self.vault.fake_to_real[fake]
+                    if "\r" in real or "\n" in real:
+                        raise ValueError("Refusing to swap multiline secret into HTTP header.")
+                    new_val = new_val.replace(fake, real)
                     changed = True
 
-            if name.lower() == "authorization":
-                decoded = _decode_basic_credentials(new_val)
-                if decoded is not None:
-                    prefix, creds = decoded
-                    swapped_creds = creds
-                    creds_changed = False
-                    for fake in fake_tokens:
-                        if fake in swapped_creds:
-                            swapped_creds = swapped_creds.replace(fake, self.vault.fake_to_real[fake])
-                            creds_changed = True
-                    if creds_changed:
-                        b64_real = base64.b64encode(swapped_creds.encode("utf-8")).decode("ascii")
-                        new_val = f"{prefix}{b64_real}"
-                        changed = True
-                        extra_scrub_values.append(b64_real)
+            decoded = _decode_basic_credentials(new_val)
+            if decoded is not None:
+                prefix, creds = decoded
+                swapped_creds = creds
+                creds_changed = False
+                for fake in fake_tokens:
+                    if fake in swapped_creds:
+                        swapped_creds = swapped_creds.replace(fake, self.vault.fake_to_real[fake])
+                        creds_changed = True
+                if creds_changed:
+                    try:
+                        raw_creds = swapped_creds.encode("utf-8")
+                    except UnicodeEncodeError:
+                        raw_creds = swapped_creds.encode("latin-1")
+                    b64_real = base64.b64encode(raw_creds).decode("ascii")
+                    new_val = f"{prefix}{b64_real}"
+                    changed = True
+                    extra_scrub_values.append(b64_real)
 
             if changed:
                 extra_scrub_values.append(new_val)
@@ -975,7 +1103,7 @@ class AgentGuardProxy:
         headers: list[tuple[str, str]],
     ) -> None:
         body = _read_request_body(reader, headers)
-        _, found_any = self._find_fake_tokens_in_request(target, headers, body)
+        _, found_any = self._find_fake_tokens_in_request(target, headers, body, include_encoded=True)
         if found_any:
             self._log("blocked_plaintext_http_secret", method=method, target=target)
             _write_http_error(
@@ -986,23 +1114,51 @@ class AgentGuardProxy:
             )
             return
 
-        if target.startswith(("http://", "https://")):
+        if target.lower().startswith("https://"):
+            _write_http_error(
+                conn,
+                400,
+                "Bad Request",
+                "HTTPS requests must use CONNECT tunneling.",
+                error_code="bad_request",
+            )
+            return
+
+        if target.lower().startswith("http://"):
             parsed = urllib.parse.urlsplit(target)
-            host = _normalize_host(parsed.hostname or "")
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+                _write_http_error(
+                    conn,
+                    400,
+                    "Bad Request",
+                    "Userinfo is not allowed in proxy request target.",
+                    error_code="bad_request",
+                )
+                return
+            host = _validate_and_normalize_host(parsed.hostname or "")
+            port = parsed.port if parsed.port is not None else 80
+            if not (1 <= port <= 65535):
+                _write_http_error(conn, 400, "Bad Request", "Port out of range.", error_code="bad_request")
+                return
             path = parsed.path or "/"
             if parsed.query:
                 path = f"{path}?{parsed.query}"
         else:
-            host_hdr = _get_header(headers, "host")
-            if not host_hdr:
-                _write_http_error(conn, 400, "Bad Request", "Missing Host header.")
+            host_hdrs = _get_headers_all(headers, "host")
+            if len(host_hdrs) != 1:
+                _write_http_error(
+                    conn,
+                    400,
+                    "Bad Request",
+                    "Missing or duplicate Host header.",
+                    error_code="bad_request",
+                )
                 return
-            host, port = _parse_host_port(host_hdr, 80)
+            host, port = _parse_host_port(host_hdrs[0], 80)
             path = target
 
-        if not host:
-            _write_http_error(conn, 400, "Bad Request", "Unable to determine target host.")
+        if host in ("127.0.0.1", "::1", "localhost") and port == self.port:
+            _write_http_error(conn, 403, "Forbidden", "Refusing to proxy request back to Agent Guard.")
             return
 
         upstream_headers = self._build_upstream_headers(headers, len(body), default_host=host)
@@ -1024,23 +1180,34 @@ class AgentGuardProxy:
         try:
             target_host, target_port = _parse_host_port(authority, 443)
         except ValueError as exc:
-            _write_http_error(conn, 400, "Bad Request", str(exc))
+            _write_http_error(conn, 400, "Bad Request", str(exc), error_code="bad_request")
             return
 
         if not target_host:
-            _write_http_error(conn, 400, "Bad Request", "Empty CONNECT host.")
+            _write_http_error(conn, 400, "Bad Request", "Empty CONNECT host.", error_code="bad_request")
+            return
+
+        if target_host in ("127.0.0.1", "::1", "localhost") and target_port == self.port:
+            _write_http_error(conn, 403, "Forbidden", "Refusing to tunnel back to Agent Guard.")
             return
 
         try:
             leaf_cert, leaf_key = self.ca.get_or_create_leaf_cert(target_host)
         except Exception as exc:
             self._log("cert_generation_failed", host=target_host, error=str(exc))
-            _write_http_error(conn, 502, "Bad Gateway", f"Failed to mint certificate for {target_host}.")
+            _write_http_error(
+                conn,
+                502,
+                "Bad Gateway",
+                f"Failed to mint certificate for {target_host}.",
+                error_code="upstream_error",
+            )
             return
 
         conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
 
         tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         tls_ctx.load_cert_chain(certfile=str(leaf_cert), keyfile=str(leaf_key))
         tls_ctx.set_alpn_protocols(["http/1.1"])
 
@@ -1055,59 +1222,85 @@ class AgentGuardProxy:
                 start_line, headers = head
                 parts = start_line.split(" ", 2)
                 if len(parts) < 2:
-                    _write_http_error(tls_conn, 400, "Bad Request", "Malformed HTTP request line.")
+                    _write_http_error(tls_conn, 400, "Bad Request", "Malformed HTTP request line.", error_code="bad_request")
                     break
                 method, target = parts[0], parts[1]
 
-                # Validate Host header matches CONNECT target host.
-                host_hdr = _get_header(headers, "host")
-                if not host_hdr:
+                # Validate single Host header matches CONNECT target host and port.
+                host_hdrs = _get_headers_all(headers, "host")
+                if not host_hdrs:
                     self._log("blocked_missing_host", connect_host=target_host, target=target)
                     _write_http_error(tls_conn, 403, "Forbidden", "Missing Host header inside TLS tunnel.")
                     break
+                if len(host_hdrs) > 1:
+                    self._log("blocked_duplicate_host", connect_host=target_host, target=target)
+                    _write_http_error(tls_conn, 403, "Forbidden", "Multiple Host headers inside TLS tunnel.")
+                    break
                 try:
-                    hdr_host, _ = _parse_host_port(host_hdr, target_port)
+                    hdr_host, hdr_port = _parse_host_port(host_hdrs[0], target_port)
                 except ValueError:
                     _write_http_error(tls_conn, 403, "Forbidden", "Invalid Host header.")
                     break
-                if hdr_host != target_host:
+                if hdr_host != target_host or hdr_port != target_port:
                     self._log(
                         "blocked_host_mismatch",
                         connect_host=target_host,
+                        connect_port=target_port,
                         host_header=hdr_host,
+                        host_port=hdr_port,
                         target=target,
                     )
                     _write_http_error(
                         tls_conn,
                         403,
                         "Forbidden",
-                        f"Host header `{hdr_host}` does not match CONNECT target `{target_host}`.",
+                        f"Host header `{hdr_host}:{hdr_port}` does not match CONNECT target `{target_host}:{target_port}`.",
                     )
                     break
 
-                # Reject absolute-form target pointing to a different host.
+                # Reject absolute-form target with userinfo or pointing to a different host/port.
                 req_path = target
-                if target.startswith(("http://", "https://")):
+                if target.lower().startswith(("http://", "https://")):
                     parsed = urllib.parse.urlsplit(target)
-                    abs_host = _normalize_host(parsed.hostname or "")
-                    if abs_host != target_host:
+                    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+                        self._log("blocked_authority_userinfo", connect_host=target_host, target=target)
+                        _write_http_error(
+                            tls_conn,
+                            403,
+                            "Forbidden",
+                            "Userinfo is not permitted in absolute-form request target.",
+                        )
+                        break
+                    try:
+                        abs_host = _validate_and_normalize_host(parsed.hostname or "")
+                    except ValueError:
+                        _write_http_error(tls_conn, 403, "Forbidden", "Invalid absolute-form request target host.")
+                        break
+                    if abs_host != target_host or (parsed.port is not None and parsed.port != target_port):
                         self._log(
                             "blocked_authority_mismatch",
                             connect_host=target_host,
+                            connect_port=target_port,
                             target_host=abs_host,
+                            target_port=parsed.port,
                         )
                         _write_http_error(
                             tls_conn,
                             403,
                             "Forbidden",
-                            "Request target host does not match CONNECT target.",
+                            "Request target host/port does not match CONNECT target.",
                         )
                         break
                     req_path = parsed.path or "/"
                     if parsed.query:
                         req_path = f"{req_path}?{parsed.query}"
 
-                body = _read_request_body(tls_reader, headers)
+                try:
+                    body = _read_request_body(tls_reader, headers)
+                except ValueError as exc:
+                    _write_http_error(tls_conn, 400, "Bad Request", str(exc), error_code="bad_request")
+                    break
+
                 client_conn_hdr = (_get_header(headers, "connection") or "").lower()
                 client_wants_close = "close" in client_conn_hdr
 
@@ -1118,9 +1311,13 @@ class AgentGuardProxy:
                     if not ok:
                         _write_http_error(tls_conn, 403, "Forbidden", err_msg or "Forbidden.")
                         break
-                    req_path, headers, body, extra_scrub = self._swap_request(
-                        req_path, headers, body, fake_tokens
-                    )
+                    try:
+                        req_path, headers, body, extra_scrub = self._swap_request(
+                            req_path, headers, body, fake_tokens
+                        )
+                    except ValueError as exc:
+                        _write_http_error(tls_conn, 403, "Forbidden", str(exc))
+                        break
 
                 upstream_headers = self._build_upstream_headers(headers, len(body))
                 scrubber = self.vault.make_scrubber(extra_values=extra_scrub)
@@ -1135,6 +1332,7 @@ class AgentGuardProxy:
                     body=body,
                     scrubber=scrubber,
                     client_wants_close=client_wants_close,
+                    fake_tokens=fake_tokens,
                 )
                 if not keep_alive:
                     break
@@ -1161,11 +1359,20 @@ class AgentGuardProxy:
         body: bytes,
         scrubber: SecretScrubber,
         client_wants_close: bool,
+        fake_tokens: list[str] = (),  # type: ignore[assignment]
     ) -> bool:
         raw_up = None
         up_sock = None
         up_reader = None
         try:
+            if any("\r" in s or "\n" in s for s in (method, path)):
+                _write_http_error(client_sock, 400, "Bad Request", "CRLF not allowed in request line.", error_code="bad_request")
+                return False
+            for k, v in headers:
+                if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                    _write_http_error(client_sock, 400, "Bad Request", "CRLF not allowed in headers.", error_code="bad_request")
+                    return False
+
             raw_up = socket.create_connection((host, port), timeout=30)
             if use_tls:
                 up_sock = self.upstream_ssl_context.wrap_socket(raw_up, server_hostname=host)
@@ -1182,11 +1389,36 @@ class AgentGuardProxy:
             up_reader = up_sock.makefile("rb")
             resp_head = _read_http_head(up_reader)
             if resp_head is None:
-                _write_http_error(client_sock, 502, "Bad Gateway", "Empty response from upstream.")
+                _write_http_error(
+                    client_sock,
+                    502,
+                    "Bad Gateway",
+                    "Empty response from upstream.",
+                    error_code="upstream_error",
+                )
                 return False
             status_line, resp_headers = resp_head
             status_parts = status_line.split(" ", 2)
             status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 502
+
+            # Never follow redirects server-side; warn if an allowlisted host redirects a
+            # secret-bearing request to plaintext HTTP or an unlisted host.
+            if fake_tokens and status_code in _REDIRECT_STATUS_CODES:
+                loc = _get_header(resp_headers, "location") or ""
+                if loc.lower().startswith(("http://", "https://")):
+                    parsed_loc = urllib.parse.urlsplit(loc)
+                    loc_host = _normalize_host(parsed_loc.hostname or "")
+                    if parsed_loc.scheme.lower() == "http" or any(
+                        not self._is_host_allowed(self.vault.fake_to_key.get(ft, "UNKNOWN"), loc_host)
+                        for ft in fake_tokens
+                    ):
+                        self._log(
+                            "redirect_to_unlisted_host",
+                            from_host=host,
+                            to_scheme=parsed_loc.scheme.lower(),
+                            to_host=loc_host,
+                            status=status_code,
+                        )
 
             content_encoding = _get_header(resp_headers, "content-encoding") or ""
             transfer_encoding = (_get_header(resp_headers, "transfer-encoding") or "").lower()
@@ -1275,9 +1507,15 @@ class AgentGuardProxy:
             ).encode("latin-1")
             client_sock.sendall(head_bytes + scrubbed_body)
             return not client_wants_close
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError) as exc:
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, zlib.error, OSError) as exc:
             self._log("upstream_error", host=host, error=str(exc))
-            _write_http_error(client_sock, 502, "Bad Gateway", f"Upstream connection failed: {exc}")
+            _write_http_error(
+                client_sock,
+                502,
+                "Bad Gateway",
+                f"Upstream connection failed: {exc}",
+                error_code="upstream_error",
+            )
             return False
         finally:
             if up_reader is not None:
