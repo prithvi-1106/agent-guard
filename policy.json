@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "default_allowed_hosts": [],
+  "secrets": {},
+  "destructive_rules": [
+    {
+      "id": "linux_disk_wipe",
+      "platform": "posix",
+      "description": "Disk or block device wipe command (mkfs, dd to /dev/, wipefs, shred /dev/).",
+      "pattern": "(?i)(?:^|\\s)(?:mkfs(?:\\.[A-Za-z0-9_+-]+)?\\b|wipefs\\b|dd\\b[^\\n;|&]*\\bof=/dev/\\S+|shred\\b[^\\n;|&]*/dev/\\S+)"
+    },
+    {
+      "id": "linux_chmod_777_root",
+      "platform": "posix",
+      "description": "Recursive chmod 777 targeting filesystem root.",
+      "pattern": "(?i)(?:^|\\s)chmod\\s+(?:-[A-Za-z]*R[A-Za-z]*|--recursive)\\s+0?777\\s+/\\*?(?:\\s|$)"
+    },
+    {
+      "id": "posix_pipe_to_shell",
+      "platform": "posix",
+      "description": "Remote download piped directly into a shell interpreter.",
+      "pattern": "(?i)\\b(?:curl|wget)\\b[^\\n]*\\|\\s*(?:sudo\\s+)?(?:/[\\w./-]+/)?(?:sh|bash|zsh)\\b"
+    },
+    {
+      "id": "git_reset_hard",
+      "platform": "cross",
+      "description": "Destructive git reset --hard.",
+      "pattern": "(?i)\\bgit\\s+(?:-[A-Za-z]+\\s+)*reset\\b[^\\n;|&]*\\s--hard(?:\\s|$)"
+    },
+    {
+      "id": "windows_rd_root",
+      "platform": "windows",
+      "description": "Recursive quiet directory removal targeting drive root or wildcard.",
+      "pattern": "(?i)(?:^|\\s)(?:rd|rmdir)\\b(?=[^\\n;|&]*\\s/s\\b)(?=[^\\n;|&]*\\s/q\\b)[^\\n;|&]*\\s[\"'`]?([A-Za-z]:[\\\\/]+\\*?|\\\\+\\*?|\\*)(?:[\"'`]|\\s|$)"
+    },
+    {
+      "id": "windows_del_root",
+      "platform": "windows",
+      "description": "Forced recursive quiet file deletion targeting drive root or wildcard.",
+      "pattern": "(?i)(?:^|\\s)del\\b(?=[^\\n;|&]*\\s/f\\b)(?=[^\\n;|&]*\\s/s\\b)(?=[^\\n;|&]*\\s/q\\b)[^\\n;|&]*\\s[\"'`]?([A-Za-z]:[\\\\/]+\\*?|\\\\+\\*?|\\*)(?:[\"'`]|\\s|$)"
+    },
+    {
+      "id": "windows_remove_item_root",
+      "platform": "windows",
+      "description": "PowerShell Remove-Item -Recurse -Force targeting root, home, parent, wildcard, or current dir.",
+      "pattern": "(?i)(?:^|\\s)remove-item\\b(?=[^\\n;|&]*-recurse\\b)(?=[^\\n;|&]*-force\\b)[^\\n;|&]*\\s[\"'`]?(?:[A-Za-z]:[\\\\/]+\\*?|\\\\+\\*?|\\$home(?:[\\\\/]\\*?)?|\\$env:userprofile(?:[\\\\/]\\*?)?|~(?:[\\\\/]\\*?)?|\\.\\.(?:[\\\\/]\\*?)?|\\.(?:[\\\\/]\\*?)?|\\*)(?:[\"'`]|\\s|$)"
+    },
+    {
+      "id": "windows_format_drive",
+      "platform": "windows",
+      "description": "Windows disk format command.",
+      "pattern": "(?i)(?:^|\\s)format(?:\\.com)?\\s+(?:/[A-Za-z0-9:]+\\s+)*[A-Za-z]:(?:\\s|$)"
+    },
+    {
+      "id": "windows_system_disk_tools",
+      "platform": "windows",
+      "description": "Windows diskpart or bcdedit system modification.",
+      "pattern": "(?i)(?:^|\\s)(?:diskpart|bcdedit)(?:\\.exe)?(?:\\s|$)"
+    },
+    {
+      "id": "windows_reg_delete_hklm",
+      "platform": "windows",
+      "description": "Registry deletion under HKLM / HKEY_LOCAL_MACHINE.",
+      "pattern": "(?i)\\breg(?:\\.exe)?\\s+delete\\s+[\"'`]?(?:HKLM|HKEY_LOCAL_MACHINE)(?:[\\\\\\s\"'`]|$)"
+    },
+    {
+      "id": "windows_powershell_iex_download",
+      "platform": "windows",
+      "description": "PowerShell download-and-execute (iex/Invoke-Expression with irm/iwr).",
+      "pattern": "(?i)(?:\\b(?:iex|invoke-expression)\\b[^\\n;|&]*\\b(?:irm|invoke-restmethod|iwr|invoke-webrequest)\\b|\\b(?:irm|invoke-restmethod|iwr|invoke-webrequest)\\b[^\\n]*\\|\\s*(?:iex|invoke-expression)\\b)"
+    },
+    {
+      "id": "sql_drop_or_truncate",
+      "platform": "sql",
+      "description": "SQL DROP TABLE, DROP DATABASE, or TRUNCATE TABLE.",
+      "pattern": "(?i)\\b(?:drop\\s+(?:table|database)|truncate\\s+table)\\b"
+    }
+  ]
+}
