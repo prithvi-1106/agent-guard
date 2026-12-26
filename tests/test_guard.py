@@ -367,6 +367,34 @@ class TestPolicyAndPrompt(unittest.TestCase):
             "block",
         )
 
+    def test_prompt_decision_default_io_uses_stderr_and_fails_closed_on_oserror_and_eof(self):
+        import io
+        from unittest.mock import patch
+
+        fake_out = io.StringIO()
+        fake_err = io.StringIO()
+        fake_in = io.StringIO("p\n")
+        with patch("sys.stdout", fake_out), patch("sys.stderr", fake_err), patch("sys.stdin", fake_in):
+            decision = prompt_decision("send key?", allow_permanent=True)
+        self.assertEqual(decision, "allow_permanent")
+        self.assertEqual(fake_out.getvalue(), "")
+        self.assertIn("[Agent Guard] Freeze: send key?", fake_err.getvalue())
+        self.assertIn("[A]llow once / [P]ermanently allow / [B]lock", fake_err.getvalue())
+
+        # EOF -> block
+        fake_err_eof = io.StringIO()
+        with patch("sys.stderr", fake_err_eof), patch("sys.stdin", io.StringIO("")):
+            self.assertEqual(prompt_decision("send key?", allow_permanent=True), "block")
+
+        # OSError while reading stdin -> block
+        class BrokenStdin:
+            def readline(self):
+                raise OSError("console handle lost")
+
+        fake_err_os = io.StringIO()
+        with patch("sys.stderr", fake_err_os), patch("sys.stdin", BrokenStdin()):
+            self.assertEqual(prompt_decision("send key?", allow_permanent=True), "block")
+
 
 class TestGuardHardening(unittest.TestCase):
     def test_hard_blocks_quote_backslash_backtick_concat_escape_and_var_splitting(self):
@@ -430,12 +458,20 @@ class TestGuardHardening(unittest.TestCase):
             (root / ".agent-guard").mkdir()
             (root / ".agent-guard" / "ca.key").write_text("KEY\n", encoding="utf-8")
 
+            def _symlink_or_skip(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+                try:
+                    link.symlink_to(target, target_is_directory=target_is_directory)
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) == 1314:
+                        self.skipTest("Symlink creation requires elevated privileges or Developer Mode on Windows (winerror 1314).")
+                    raise
+
             link_env = root / "innocent.txt"
-            link_env.symlink_to(root / ".env.real")
+            _symlink_or_skip(link_env, root / ".env.real")
             link_dir = root / "dir_link"
-            link_dir.symlink_to(root / ".agent-guard")
+            _symlink_or_skip(link_dir, root / ".agent-guard", target_is_directory=True)
             fake_env_link = root / ".env"
-            fake_env_link.symlink_to(root / ".env.real")
+            _symlink_or_skip(fake_env_link, root / ".env.real")
 
             for cmd in (
                 "cat innocent.txt",

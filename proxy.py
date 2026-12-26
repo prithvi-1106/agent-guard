@@ -811,7 +811,7 @@ class AgentGuardProxy:
         policy: dict[str, Any] | None = None,
         state_dir: Path | str | None = None,
         on_unlisted_host: Callable[[str, str, str, str], str] | None = None,
-        prompt_lock: threading.Lock | None = None,
+        prompt_lock: threading.Lock | threading.RLock | None = None,
         upstream_ssl_context: ssl.SSLContext | None = None,
         cert_backend: str = "auto",
         log_fn: Callable[[dict[str, Any]], Any] | None = None,

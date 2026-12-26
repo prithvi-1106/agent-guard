@@ -875,25 +875,64 @@ def prompt_decision(
     reason: str,
     *,
     allow_permanent: bool = False,
-    input_fn: Callable[[str], str] = input,
+    input_fn: Callable[[str], str] | None = None,
     output_fn: Callable[[str], Any] | None = None,
-    lock: threading.Lock | None = None,
+    lock: threading.Lock | threading.RLock | None = None,
+    output_lock: threading.Lock | threading.RLock | None = None,
 ) -> str:
     """Prompt the user on an interactive terminal for a freeze decision.
 
     Returns one of: `"allow_once"`, `"allow_permanent"` (only if `allow_permanent=True`),
     or `"block"` (default on Enter, EOF, Ctrl+C, or unrecognized input).
     """
-    writer = output_fn if output_fn is not None else (lambda msg: print(msg, file=sys.stderr))
     options = "[A]llow once / [P]ermanently allow / [B]lock" if allow_permanent else "[A]llow once / [B]lock"
     prompt_text = f"Decision {options} (default B): "
 
+    def _write_stderr_raw(text: str) -> None:
+        def _emit() -> None:
+            buf = getattr(sys.stderr, "buffer", None)
+            if buf is not None:
+                buf.write(text.encode("utf-8", errors="replace"))
+                buf.flush()
+            else:
+                sys.stderr.write(text)
+                sys.stderr.flush()
+
+        if output_lock is not None:
+            with output_lock:
+                _emit()
+        else:
+            _emit()
+
+    def _write_message(msg: str) -> None:
+        if output_fn is not None:
+            output_fn(msg)
+        else:
+            _write_stderr_raw(msg + "\n")
+
     def _ask() -> str:
-        writer(f"\n[Agent Guard] Freeze: {reason}")
         try:
-            choice = input_fn(prompt_text).strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            writer("\n[Agent Guard] Blocked (no interactive approval).")
+            if input_fn is not None and input_fn is not input:
+                _write_message(f"\n[Agent Guard] Freeze: {reason}")
+                choice = input_fn(prompt_text).strip().lower()
+            else:
+                if output_fn is not None:
+                    output_fn(f"\n[Agent Guard] Freeze: {reason}")
+                    output_fn(prompt_text)
+                else:
+                    # Write banner + prompt atomically to stderr (never stdout via input(prompt)).
+                    _write_stderr_raw(f"\n[Agent Guard] Freeze: {reason}\n{prompt_text}")
+                if sys.stdin is None:
+                    raise EOFError("stdin is unavailable.")
+                line = sys.stdin.readline()
+                if line == "":
+                    raise EOFError("EOF while reading interactive prompt.")
+                choice = line.strip().lower()
+        except (EOFError, KeyboardInterrupt, OSError, ValueError):
+            try:
+                _write_message("\n[Agent Guard] Blocked (no interactive approval).")
+            except (OSError, ValueError):
+                pass
             return "block"
 
         if choice in ("a", "allow", "allow once"):

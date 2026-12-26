@@ -147,7 +147,12 @@ def _load_or_default_policy(policy_path: Path) -> dict[str, Any]:
 
 
 def _is_interactive_tty() -> bool:
-    return sys.stdin.isatty() and sys.stderr.isatty()
+    if sys.stdin is None or sys.stderr is None:
+        return False
+    try:
+        return bool(sys.stdin.isatty() and sys.stderr.isatty())
+    except (OSError, ValueError):
+        return False
 
 
 def _cmd_init(root_dir: Path) -> int:
@@ -233,7 +238,12 @@ def _cmd_doctor(root_dir: Path) -> int:
         ok_all = False
         lines.append(f"FAIL  root CA key permissions should be 0o600 (found {ca_status['ca_key_mode']})")
     else:
-        mode_note = f", key mode {ca_status['ca_key_mode']}" if ca_status["ca_key_mode"] else ""
+        if ca_status["ca_key_mode"]:
+            mode_note = f", key mode {ca_status['ca_key_mode']}"
+        elif os.name != "posix":
+            mode_note = " (POSIX mode check skipped on non-POSIX OS)"
+        else:
+            mode_note = ""
         lines.append(f"OK    root CA valid{mode_note}")
 
     # 3. policy.json schema
@@ -280,7 +290,7 @@ def _cmd_doctor(root_dir: Path) -> int:
             lines.append("OK    .gitignore protects .env.real and .agent-guard/")
 
     for line in lines:
-        print(line)
+        print(line, flush=True)
     return 0 if ok_all else 1
 
 
@@ -399,7 +409,7 @@ def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
     policy = _load_or_default_policy(policy_path)
     scrubber = vault.make_scrubber()
     interactive = _is_interactive_tty()
-    prompt_lock = threading.Lock()
+    prompt_lock = threading.RLock()
     stderr_lock = threading.Lock()
 
     cmd_str = shlex.join(cmd_args)
@@ -435,6 +445,7 @@ def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
             safe_reason,
             allow_permanent=False,
             lock=prompt_lock,
+            output_lock=stderr_lock,
         )
         if decision != "allow_once":
             _log_stderr_event(
@@ -448,10 +459,11 @@ def _cmd_wrap_cmd(root_dir: Path, raw_args: list[str]) -> int:
 
     def _on_unlisted_host(key_name: str, host: str, method: str, target: str) -> str:
         safe_target = scrubber.scrub_text(target)
+        # AgentGuardProxy._authorize_tokens already holds prompt_lock when calling this.
         return prompt_decision(
             f"Allow secret `{key_name}` to be sent over HTTPS to `{host}` ({method} {safe_target})?",
             allow_permanent=True,
-            lock=prompt_lock,
+            output_lock=stderr_lock,
         )
 
     proxy = AgentGuardProxy(

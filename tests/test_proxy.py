@@ -240,6 +240,9 @@ class TestCertAuthority(unittest.TestCase):
                     try:
                         with server_ctx.wrap_socket(s1, server_side=True) as tls:
                             tls.recv(1)
+                    except ConnectionAbortedError as exc:
+                        if getattr(exc, "winerror", None) != 10053:
+                            err.append(exc)
                     except Exception as exc:
                         err.append(exc)
 

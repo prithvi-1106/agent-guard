@@ -77,6 +77,14 @@ class TestCliInitAndDoctor(unittest.TestCase):
         doc_out = doc.stdout.decode("utf-8", errors="replace")
         self.assertNotIn(real_secret, doc_out)
         self.assertIn("OK", doc_out)
+        for expected in (
+            "cert backend:",
+            "root CA valid",
+            "policy.json valid",
+            ".env.real <-> .env in sync",
+            ".gitignore protects",
+        ):
+            self.assertIn(expected, doc_out)
 
     def test_doctor_detects_missing_init_and_out_of_sync_env(self):
         # Before init -> fails
@@ -160,8 +168,8 @@ class TestCliWrapCmd(unittest.TestCase):
         )
         proc = _run_cli(self.root, ["wrap-cmd", "--", sys.executable, "-c", script])
         self.assertEqual(proc.returncode, 0)
-        out = proc.stdout.decode("utf-8")
-        err = proc.stderr.decode("utf-8")
+        out = proc.stdout.decode("utf-8").replace("\r\n", "\n")
+        err = proc.stderr.decode("utf-8").replace("\r\n", "\n")
         self.assertEqual(out, f"out={REDACTION_MARKER}\n")
         self.assertEqual(err, f"err={REDACTION_MARKER}\n")
 
@@ -194,6 +202,58 @@ class TestCliWrapCmd(unittest.TestCase):
         self.assertEqual(proc.stdout.decode("utf-8").strip(), "HTTP_403")
         self.assertNotIn(self.real_secret, proc.stdout.decode("utf-8"))
         self.assertNotIn(self.real_secret, proc.stderr.decode("utf-8"))
+
+    def test_wrap_cmd_interactive_prompt_does_not_deadlock(self):
+        import io
+        from unittest.mock import patch
+        import cli
+
+        class _FakeStream:
+            def __init__(self, data: bytes = b""):
+                self.buffer = io.BytesIO(data)
+                self._text = io.TextIOWrapper(self.buffer, encoding="utf-8")
+
+            def isatty(self):
+                return True
+
+            def readline(self):
+                return self._text.readline()
+
+            def write(self, s):
+                return self._text.write(s)
+
+            def flush(self):
+                self._text.flush()
+
+        fake_out = _FakeStream()
+        fake_err = _FakeStream()
+        fake_in = _FakeStream(b"b\n")
+
+        script = (
+            "import os, urllib.request, urllib.error\n"
+            "req = urllib.request.Request('https://example.com', headers={'Authorization': 'Bearer ' + os.environ['MY_API_KEY']})\n"
+            "try:\n"
+            "    urllib.request.urlopen(req, timeout=5)\n"
+            "    print('UNEXPECTED_OK')\n"
+            "except urllib.error.HTTPError as e:\n"
+            "    print(f'HTTP_{e.code}')\n"
+        )
+        with (
+            patch.object(cli, "_is_interactive_tty", return_value=True),
+            patch("sys.stdout", fake_out),
+            patch("sys.stderr", fake_err),
+            patch("sys.stdin", fake_in),
+        ):
+            rc = cli._cmd_wrap_cmd(self.root, ["--", sys.executable, "-c", script])
+
+        out_text = fake_out.buffer.getvalue().decode("utf-8", errors="replace")
+        err_text = fake_err.buffer.getvalue().decode("utf-8", errors="replace")
+        self.assertEqual(rc, 0, err_text)
+        self.assertEqual(out_text.strip(), "HTTP_403")
+        self.assertIn("[Agent Guard] Freeze:", err_text)
+        self.assertIn("[A]llow once / [P]ermanently allow / [B]lock", err_text)
+        self.assertNotIn(self.real_secret, out_text)
+        self.assertNotIn(self.real_secret, err_text)
 
 
 class TestCliWrapMcp(unittest.TestCase):
@@ -328,11 +388,19 @@ class TestCliHardening(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def _symlink_or_skip(self, link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+        try:
+            link.symlink_to(target, target_is_directory=target_is_directory)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Symlink creation requires elevated privileges or Developer Mode on Windows (winerror 1314).")
+            raise
+
     def test_wrap_cmd_blocks_symlink_to_env_real_and_agent_guard(self):
         link_env = self.root / "harmless.txt"
-        link_env.symlink_to(self.root / ENV_REAL_FILENAME)
+        self._symlink_or_skip(link_env, self.root / ENV_REAL_FILENAME)
         link_dir = self.root / "meta"
-        link_dir.symlink_to(self.root / STATE_DIR_NAME)
+        self._symlink_or_skip(link_dir, self.root / STATE_DIR_NAME, target_is_directory=True)
 
         for target in (str(link_env), str(link_dir / "ca.key")):
             with self.subTest(target=target):
@@ -444,7 +512,7 @@ class TestCliHardening(unittest.TestCase):
 
     def test_wrap_mcp_blocks_symlink_in_tool_args(self):
         link_env = self.root / "safe_name.txt"
-        link_env.symlink_to(self.root / ENV_REAL_FILENAME)
+        self._symlink_or_skip(link_env, self.root / ENV_REAL_FILENAME)
         server = self.root / "noop_mcp.py"
         server.write_text(
             "import json, sys\n"
